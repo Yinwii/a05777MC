@@ -5,7 +5,7 @@ use crate::anticheat_bridge::{
     process_violations, process_violations_with_movement, SingleWorldBlockLookup,
 };
 use crate::combat::{self, HurtFrameDecision, MeleeAttackInput};
-use crate::entities::ArrowEntry;
+use crate::entities::{ActiveFishingBobber, ActiveSplashPotion, ArrowEntry};
 use crate::server::{
     chunks_in_radius, deposit_into_container_slots, ActiveItemUse, ActiveItemUseKind,
     ConnectedPlayer, OpenContainer, ServerInner, CONTAINER_CHEST_SLOTS,
@@ -353,18 +353,27 @@ pub fn handle_play_packet(
                 if process_violations(server, player, use_vs).kicked {
                     return;
                 }
-                let new_item_if_changed = {
+                let (new_item_if_changed, holds_rod) = {
                     let mut st = player.state.write();
                     let old_slot = st.inventory.held_slot();
-                    if old_slot == new_slot {
+                    let changed = if old_slot == new_slot {
                         None
                     } else {
                         let old_item = st.inventory.held_item().clone();
                         st.inventory.set_held_slot(new_slot);
                         let new_item = st.inventory.held_item().clone();
                         (old_item != new_item).then_some(new_item)
-                    }
+                    };
+                    let rod = st
+                        .inventory
+                        .held_item()
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty() && s.item_id == 346);
+                    (changed, rod)
                 };
+                if !holds_rod {
+                    server.despawn_player_fishing_bobber(player.profile.uuid);
+                }
                 if let Some(new_item) = new_item_if_changed {
                     let world_name = player.world.read().clone();
                     server.record_player_equipment_change(player, &world_name, 0, new_item);
@@ -446,7 +455,12 @@ pub fn handle_play_packet(
                     EntityActionKind::StartSprinting => {
                         let food_ok = st.food > 6
                             || !matches!(st.gamemode, GameMode::Survival | GameMode::Adventure);
-                        st.sprinting = !st.sneaking && food_ok && !has_blindness;
+                        // On 1.21.6+ (`>= 771`), `StartSneaking`/`StopSneaking` are synthesized
+                        // from `PlayerInput` independently of `PlayerCommand(StartSprinting)`.
+                        // Never drop `StartSprinting` due to a 1-tick stale `st.sneaking`.
+                        st.sprinting = (player.protocol_version >= 771 || !st.sneaking)
+                            && food_ok
+                            && !has_blindness;
                     }
                     EntityActionKind::StopSprinting => st.sprinting = false,
                     _ => {}
@@ -828,8 +842,12 @@ pub fn handle_play_packet(
                 *player.absorption.lock() = 0.0;
                 *player.last_vy.lock() = 0.0;
                 *player.regen_ticks.lock() = 0;
+                player.hunger_drain_enabled.store(false, Ordering::Relaxed);
+                *player.food_exhaustion.lock() = 0.0;
+                server.set_fire_ticks(player.profile.uuid, 0);
                 let _ = player.active_item_use.lock().take();
                 server.detach_all_links(player.profile.uuid);
+                server.despawn_player_fishing_bobber(player.profile.uuid);
                 let prev_wid = player.open_window_id.swap(0, Ordering::AcqRel);
                 if prev_wid != 0 {
                     player.send(PlayClientbound::CloseWindow {
@@ -1935,6 +1953,13 @@ fn handle_use_entity(
         return;
     }
 
+    // On 1.9+ (`>= 107`) with `legacy_pvp_1_8 = false`, vanilla clients gate `0.6x` sprint-hit
+    // slowdown behind attack recharge (`> 0.9` cooldown); clear strict `must_attack_slow` so
+    // non-fully-charged 1.9+ hits never false-flag `KeepSprint`.
+    if !server.config.multiversion.legacy_pvp_1_8 && player.protocol_version >= 107 {
+        server.anticheat.clear_must_attack_slow(player.profile.uuid);
+    }
+
     let current_tick = server.current_tick();
     let (held_item, attacker_loc, attacker_sprinting) = {
         let st = player.state.read();
@@ -1999,6 +2024,7 @@ fn handle_use_entity(
         victim_resistance_amp,
     );
     if !reduced_damage.is_finite() || reduced_damage <= 0.0 {
+        server.anticheat.clear_must_attack_slow(player.profile.uuid);
         return;
     }
 
@@ -2010,7 +2036,17 @@ fn handle_use_entity(
         reduced_damage,
         DamageCause::Melee,
     ) {
-        HurtFrameDecision::Rejected => return,
+        HurtFrameDecision::Rejected => {
+            // On vanilla clients (`EntityOtherPlayerMP.attackEntityFrom` / `RemotePlayer.hurt`),
+            // hitting an active Survival enemy during server i-frames STILL applies `0.6x` sprint-hit
+            // slowdown — so keep `must_attack_slow` active for enemy PvP (preventing KeepSprint
+            // bypasses via high-CPS i-frame hits), and only clear for cooperative teammates whose
+            // client skips friendly-fire attacks.
+            if player.is_cooperative_teammate(&victim.profile.name) {
+                server.anticheat.clear_must_attack_slow(player.profile.uuid);
+            }
+            return;
+        }
         HurtFrameDecision::Full { applied_damage } => (applied_damage, 0.0),
         HurtFrameDecision::Differential { applied_damage } => {
             (applied_damage, (reduced_damage - applied_damage).max(0.0))
@@ -2036,6 +2072,7 @@ fn handle_use_entity(
         || *player.world.read() != attacker_world
         || *victim.world.read() != attacker_world
     {
+        server.anticheat.clear_must_attack_slow(player.profile.uuid);
         return;
     }
     {
@@ -2043,6 +2080,7 @@ fn handle_use_entity(
         if matches!(vst.gamemode, GameMode::Creative | GameMode::Spectator)
             || vst.abilities.invulnerable
         {
+            server.anticheat.clear_must_attack_slow(player.profile.uuid);
             return;
         }
     }
@@ -2057,15 +2095,32 @@ fn handle_use_entity(
         combat::evaluate_hurt_frames(&mut hurt, eval_amount, DamageCause::Melee)
     };
     match decision {
-        HurtFrameDecision::Rejected => return,
+        HurtFrameDecision::Rejected => {
+            if player.is_cooperative_teammate(&victim.profile.name) {
+                server.anticheat.clear_must_attack_slow(player.profile.uuid);
+            }
+            return;
+        }
         HurtFrameDecision::Differential { .. } => {
             // Higher hit inside i-frame window: apply differential damage only (no KB / hurt FX).
-            server.apply_post_event_damage_with_decision(
+            let died = server.apply_post_event_damage_with_decision(
                 &victim,
                 decision,
                 Some(player.profile.uuid),
                 DamageCause::Melee,
             );
+            server.add_food_exhaustion(player, 0.3);
+            if attack.fire_aspect_level > 0
+                && !died
+                && !victim.is_dead.load(Ordering::Acquire)
+                && victim.teleport_seq.load(Ordering::Acquire) == tp_before
+                && *victim.world.read() == attacker_world
+            {
+                let burn_ticks = i32::from(attack.fire_aspect_level).saturating_mul(80);
+                if burn_ticks > server.get_fire_ticks(victim.profile.uuid) {
+                    server.set_fire_ticks(victim.profile.uuid, burn_ticks);
+                }
+            }
             return;
         }
         HurtFrameDecision::Full { .. } => {}
@@ -2121,12 +2176,24 @@ fn handle_use_entity(
         );
     }
 
-    server.apply_post_event_damage_with_decision(
+    let died = server.apply_post_event_damage_with_decision(
         &victim,
         decision,
         Some(player.profile.uuid),
         DamageCause::Melee,
     );
+    server.add_food_exhaustion(player, 0.3);
+    if attack.fire_aspect_level > 0
+        && !died
+        && !victim.is_dead.load(Ordering::Acquire)
+        && victim.teleport_seq.load(Ordering::Acquire) == tp_before
+        && *victim.world.read() == attacker_world
+    {
+        let burn_ticks = i32::from(attack.fire_aspect_level).saturating_mul(80);
+        if burn_ticks > server.get_fire_ticks(victim.profile.uuid) {
+            server.set_fire_ticks(victim.profile.uuid, burn_ticks);
+        }
+    }
 }
 
 fn rollback_player_movement(
@@ -2443,7 +2510,7 @@ fn handle_movement(
         return;
     }
 
-    {
+    let is_sprinting = {
         // Acquire `player.world` BEFORE `player.state` (canonical lock order) to prevent ABBA
         // deadlocks against `world` -> `state` callers, while closing the TOCTOU race where a
         // concurrent `teleport_player` or `transfer_player_world_internal` ran after line 1652.
@@ -2456,11 +2523,31 @@ fn handle_movement(
         }
         st.location = ev.to;
         player.update_last_fixed_pos(ev.to);
-    }
+        st.sprinting
+    };
     if !has_position || ev.to.on_ground {
         *player.last_vy.lock() = 0.0;
     } else {
         *player.last_vy.lock() = ev.to.y - from.y;
+    }
+
+    if has_position {
+        let mut exhaustion = 0.0_f32;
+        if is_sprinting {
+            let h_dx = ev.to.x - from.x;
+            let h_dz = ev.to.z - from.z;
+            let h_dist = (h_dx * h_dx + h_dz * h_dz).sqrt();
+            if h_dist > 1e-4 && h_dist < 10.0 {
+                exhaustion += 0.1 * (h_dist as f32);
+            }
+        }
+        let dy = ev.to.y - from.y;
+        if from.on_ground && !ev.to.on_ground && dy > 0.15 && dy < 1.5 {
+            exhaustion += if is_sprinting { 0.8 } else { 0.2 };
+        }
+        if exhaustion > 0.0 {
+            server.add_food_exhaustion(player, exhaustion);
+        }
     }
 
     update_fall_damage(server, player, &world_name, from, ev.to);
@@ -3353,6 +3440,47 @@ fn handle_digging(
                 location,
                 block_state: existing,
             });
+            let (haste_amp, fatigue_amp) =
+                player.raw_mining_effect_amplifiers(server.current_tick());
+            let client_may_instant_break = gamemode == GameMode::Creative
+                || (gamemode == GameMode::Survival
+                    && !existing.is_air()
+                    && !is_survival_unbreakable_block(existing.block_id())
+                    && a05777mc_anticheat::is_vanilla_instant_break(
+                        existing.block_id(),
+                        held_item_id,
+                        efficiency_level,
+                        haste_amp,
+                        fatigue_amp,
+                        true,
+                        false,
+                    ));
+            if client_may_instant_break {
+                server
+                    .anticheat
+                    .on_cancelled_block_break(player.profile.uuid, location);
+                if server.is_anticheat_enabled() {
+                    player.try_send_tx_boundary(a05777mc_anticheat::TxEvent::BlockChange {
+                        pos: location,
+                        prev: existing,
+                        next: existing,
+                    });
+                }
+            }
+            if let Some(dir) = Direction::from_u8(face) {
+                let adjacent = location.offset(dir);
+                if (0..256).contains(&adjacent.y) {
+                    if let Some(fire_state) = world
+                        .get_block_if_loaded_or_empty(adjacent)
+                        .filter(|s| s.block_id() == block::FIRE)
+                    {
+                        player.send(PlayClientbound::BlockChange {
+                            location: adjacent,
+                            block_state: fire_state,
+                        });
+                    }
+                }
+            }
             return;
         }
     }
@@ -3404,7 +3532,95 @@ fn handle_digging(
                 location,
                 block_state: existing,
             });
+            if status == 0 {
+                if let Some(dir) = Direction::from_u8(face) {
+                    let adjacent = location.offset(dir);
+                    if (0..256).contains(&adjacent.y) {
+                        if let Some(fire_state) = world
+                            .get_block_if_loaded_or_empty(adjacent)
+                            .filter(|s| s.block_id() == block::FIRE)
+                        {
+                            player.send(PlayClientbound::BlockChange {
+                                location: adjacent,
+                                block_state: fire_state,
+                            });
+                        }
+                    }
+                }
+            }
             return;
+        }
+    }
+
+    // Vanilla 1.8.9 `World.extinguishFire`: punching a support block face adjacent to
+    // `block::FIRE (51)` extinguishes the fire via cancellable `BlockBreakEvent` without
+    // damaging/breaking the solid support block beneath.
+    if status == 0 && matches!(gamemode, GameMode::Survival | GameMode::Adventure) {
+        if let Some(dir) = Direction::from_u8(face) {
+            let adjacent = location.offset(dir);
+            if (0..256).contains(&adjacent.y) {
+                if let Some(fire_state) = world
+                    .get_block_if_loaded_or_empty(adjacent)
+                    .filter(|s| s.block_id() == block::FIRE)
+                {
+                    let mut fire_ev = BlockBreakEvent {
+                        uuid: player.profile.uuid,
+                        pos: adjacent,
+                        previous_state: fire_state,
+                        cancelled: false,
+                    };
+                    server.events.fire(&mut fire_ev);
+                    if *player.world.read() != world_name {
+                        return;
+                    }
+                    if fire_ev.cancelled {
+                        let current_fire = world
+                            .get_block_if_loaded_or_empty(adjacent)
+                            .unwrap_or(fire_state);
+                        player.send(PlayClientbound::BlockChange {
+                            location: adjacent,
+                            block_state: current_fire,
+                        });
+                    } else {
+                        world.set_block(adjacent, BlockState::AIR);
+                        server.broadcast_world(
+                            &world_name,
+                            PlayClientbound::BlockChange {
+                                location: adjacent,
+                                block_state: BlockState::AIR,
+                            },
+                        );
+                        server.refresh_connectable_neighbors_for_modern_viewers(
+                            &world_name,
+                            &world,
+                            &[adjacent],
+                        );
+                        let fizz_loc = Location::new(
+                            adjacent.x as f64 + 0.5,
+                            adjacent.y as f64 + 0.5,
+                            adjacent.z as f64 + 0.5,
+                            0.0,
+                            0.0,
+                            false,
+                        );
+                        server.play_sound_world(&world_name, "random.fizz", fizz_loc, 0.5, 2.6);
+                        server.anticheat.record_recent_block_breaks_by(
+                            &world_name,
+                            &[(adjacent, fire_state)],
+                            Some(player.profile.uuid),
+                        );
+                    }
+                    if gamemode == GameMode::Adventure {
+                        if let Some(existing) = world.get_block_if_loaded_or_empty(location) {
+                            player.send(PlayClientbound::BlockChange {
+                                location,
+                                block_state: existing,
+                            });
+                        }
+                    }
+                    return;
+                }
+            }
         }
     }
 
@@ -3446,6 +3662,39 @@ fn handle_digging(
                             ploc.on_ground,
                             in_water,
                         );
+                        // If `status == 0` missed vanilla instant-break solely because server-side
+                        // `on_ground` or `eye_in_water` lagged 1 tick behind the client (or due to
+                        // Aqua Affinity), revert `location` immediately and grant 1-RTT Phase grace
+                        // so the client never retains a permanent ghost `AIR` hole.
+                        if !instant
+                            && (!ploc.on_ground || in_water)
+                            && a05777mc_anticheat::is_vanilla_instant_break(
+                                block_id,
+                                held_item_id,
+                                efficiency_level,
+                                haste_amp,
+                                fatigue_amp,
+                                true,
+                                false,
+                            )
+                        {
+                            player.send(PlayClientbound::BlockChange {
+                                location,
+                                block_state: previous_state,
+                            });
+                            server
+                                .anticheat
+                                .on_cancelled_block_break(player.profile.uuid, location);
+                            if server.is_anticheat_enabled() {
+                                player.try_send_tx_boundary(
+                                    a05777mc_anticheat::TxEvent::BlockChange {
+                                        pos: location,
+                                        prev: previous_state,
+                                        next: previous_state,
+                                    },
+                                );
+                            }
+                        }
                         survival_instant_break = instant;
                         instant
                     }
@@ -3476,9 +3725,6 @@ fn handle_digging(
     server.events.fire(&mut ev);
 
     if ev.cancelled || survival_unbreakable || *player.world.read() != world_name {
-        // Note: `AnticheatEngine` keeps `last_cancelled_dig_finish` internal (no public
-        // cancelled-dig-finish setter is exposed yet); do NOT call `record_recent_block_breaks_by`
-        // here because the block remained solid and world-wide break grace is for actual removals.
         if *player.world.read() == world_name {
             let current_state = world
                 .get_block_if_loaded_or_empty(location)
@@ -3487,6 +3733,39 @@ fn handle_digging(
                 location,
                 block_state: current_state,
             });
+            server
+                .anticheat
+                .on_cancelled_block_break(player.profile.uuid, location);
+            if server.is_anticheat_enabled() {
+                player.try_send_tx_boundary(a05777mc_anticheat::TxEvent::BlockChange {
+                    pos: location,
+                    prev: current_state,
+                    next: current_state,
+                });
+            }
+            if let Some(partner_pos) = double_block_partner_pos(location, previous_state) {
+                if (0..256).contains(&partner_pos.y) {
+                    if let Some(partner_state) = world
+                        .get_block_if_loaded_or_empty(partner_pos)
+                        .filter(|s| s.block_id() == previous_state.block_id())
+                    {
+                        player.send(PlayClientbound::BlockChange {
+                            location: partner_pos,
+                            block_state: partner_state,
+                        });
+                        server
+                            .anticheat
+                            .on_cancelled_block_break(player.profile.uuid, partner_pos);
+                        if server.is_anticheat_enabled() {
+                            player.try_send_tx_boundary(a05777mc_anticheat::TxEvent::BlockChange {
+                                pos: partner_pos,
+                                prev: partner_state,
+                                next: partner_state,
+                            });
+                        }
+                    }
+                }
+            }
         }
     } else {
         if survival_instant_break {
@@ -3494,6 +3773,7 @@ fn handle_digging(
         }
         world.set_block(location, BlockState::AIR);
         let mut broken_for_ac = vec![(location, previous_state)];
+        let mut broken_positions = vec![location];
         if matches!(
             previous_state.block_id(),
             block::CHEST | block::TRAPPED_CHEST
@@ -3519,6 +3799,7 @@ fn handle_digging(
                 }) {
                     world.set_block(partner_pos, BlockState::AIR);
                     broken_for_ac.push((partner_pos, partner_state));
+                    broken_positions.push(partner_pos);
                     server.broadcast_world(
                         &world_name,
                         PlayClientbound::BlockChange {
@@ -3529,6 +3810,11 @@ fn handle_digging(
                 }
             }
         }
+        server.refresh_connectable_neighbors_for_modern_viewers(
+            &world_name,
+            &world,
+            &broken_positions,
+        );
         server.anticheat.record_recent_block_breaks_by(
             &world_name,
             &broken_for_ac,
@@ -3613,8 +3899,8 @@ fn record_cancelled_place_with_tx(
 }
 
 /// Reverts a client-predicted door, trapdoor, or fence-gate toggle (including the partner half of
-/// a 2-block door) and notifies anticheat via `on_cancelled_block_place` so the 1-RTT local
-/// open/close toggle does not trigger `Phase`.
+/// a 2-block door) and notifies anticheat via `on_cancelled_block_toggle` + `on_cancelled_block_place`
+/// so the 1-RTT local open/close toggle does not trigger `Phase` or `Fly`.
 fn revert_client_toggleable_block(
     server: &ServerInner,
     player: &ConnectedPlayer,
@@ -3627,6 +3913,9 @@ fn revert_client_toggleable_block(
         location,
         block_state: clicked_state,
     });
+    server
+        .anticheat
+        .on_cancelled_block_toggle(player.profile.uuid, location);
     record_cancelled_place_with_tx(server, player, location, clicked_state, now_ms);
     if let Some(partner_pos) = double_block_partner_pos(location, clicked_state) {
         if (0..256).contains(&partner_pos.y) {
@@ -3635,6 +3924,9 @@ fn revert_client_toggleable_block(
                     location: partner_pos,
                     block_state: partner_state,
                 });
+                server
+                    .anticheat
+                    .on_cancelled_block_toggle(player.profile.uuid, partner_pos);
                 record_cancelled_place_with_tx(server, player, partner_pos, partner_state, now_ms);
             }
         }
@@ -3646,7 +3938,8 @@ fn revert_client_toggleable_block(
 fn is_client_predicted_placeable_item(item_id: i16) -> bool {
     matches!(
         item_id,
-        287 // string (tripwire)
+        259 // flint and steel
+            | 287 // string (tripwire)
             | 295 // wheat seeds
             | 323 // sign
             | 324 // oak door
@@ -3708,7 +4001,7 @@ fn slab_doubling_state(
 }
 
 fn resync_held_slot(player: &ConnectedPlayer, gamemode: GameMode) {
-    if gamemode == GameMode::Survival {
+    if matches!(gamemode, GameMode::Survival | GameMode::Adventure) {
         let st = player.state.read();
         let active_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
         player.send(PlayClientbound::SetSlot {
@@ -3716,6 +4009,312 @@ fn resync_held_slot(player: &ConnectedPlayer, gamemode: GameMode) {
             slot: active_idx as i16,
             item: st.inventory.get_slot(active_idx).clone(),
         });
+    }
+}
+
+/// Casts or reels in a player's Fishing Rod (`346`) bobber without arming `using_item`
+/// (preserving 0 anticheat NoSlow false positives across `1.8.9–26.4.1+`).
+fn handle_fishing_rod_use(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+) {
+    let owner_uuid = player.profile.uuid;
+    if server.despawn_player_fishing_bobber(owner_uuid) {
+        return;
+    }
+    let (loc, sneaking) = {
+        let st = player.state.read();
+        (st.location, st.sneaking)
+    };
+    let (_, eye_y, _) = player_eye_pos(player, loc, sneaking);
+    let yaw_rad = f64::from(loc.yaw).to_radians();
+    let pitch_rad = f64::from(loc.pitch).to_radians();
+    let dx = -yaw_rad.sin() * pitch_rad.cos();
+    let dy = -pitch_rad.sin();
+    let dz = yaw_rad.cos() * pitch_rad.cos();
+    let speed = 1.5_f64;
+
+    let entity_id = server.allocate_entity_id();
+    let bobber = ActiveFishingBobber {
+        entity_id,
+        owner_uuid,
+        owner_eid: player.entity_id,
+        world_name: world_name.to_string(),
+        x: loc.x,
+        y: eye_y - 0.10,
+        z: loc.z,
+        vx: dx * speed,
+        vy: dy * speed,
+        vz: dz * speed,
+        ticks_lived: 0,
+        stuck_in_ground: false,
+    };
+    let spawn_chunk = bobber.location().chunk_pos();
+    let pkts = bobber.spawn_packets();
+    server.fishing_bobber_owners.insert(entity_id, owner_uuid);
+    if let Some(prev) = server.fishing_bobbers.insert(owner_uuid, bobber) {
+        server.fishing_bobber_owners.remove(&prev.entity_id);
+        server.broadcast_despawn_world_entities(&prev.world_name, &[prev.entity_id]);
+    }
+    server.broadcast_spawn_world_entity(world_name, entity_id, spawn_chunk, &pkts);
+    server.play_sound_world(world_name, "random.bow", loc, 0.5, 0.5);
+}
+
+/// Throws a 1.8.9 Splash Potion (`373` with `damage & 0x4000 != 0`) without arming `using_item`,
+/// consuming 1 bottle in Survival/Adventure and spawning `SPLASH_POTION (73)`.
+fn handle_splash_potion_throw(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    item: &ItemStack,
+    gamemode: GameMode,
+) {
+    if matches!(gamemode, GameMode::Survival | GameMode::Adventure) {
+        let consumed = {
+            let mut st = player.state.write();
+            let active_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+            if let Some(mut stack) = st.inventory.get_slot(active_idx).clone() {
+                if !stack.is_empty()
+                    && stack.item_id == item.item_id
+                    && stack.damage == item.damage
+                    && stack.nbt_bytes == item.nbt_bytes
+                {
+                    stack.count -= 1;
+                    let next = if stack.count > 0 { Some(stack) } else { None };
+                    st.inventory.set_slot(active_idx, next.clone());
+                    Some((active_idx, next))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let Some((active_idx, next_item)) = consumed else {
+            resync_held_slot(player, gamemode);
+            return;
+        };
+        player.send(PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: active_idx as i16,
+            item: next_item.clone(),
+        });
+        server.broadcast_world_except(
+            world_name,
+            player.profile.uuid,
+            PlayClientbound::EntityEquipment {
+                entity_id: player.entity_id,
+                slot: 0,
+                item: next_item,
+            },
+        );
+    }
+
+    let (loc, sneaking) = {
+        let st = player.state.read();
+        (st.location, st.sneaking)
+    };
+    let (_, eye_y, _) = player_eye_pos(player, loc, sneaking);
+    let yaw_rad = f64::from(loc.yaw).to_radians();
+    let pitch_rad = f64::from(loc.pitch).to_radians();
+    let pitch_off_rad = f64::from(loc.pitch - 20.0).to_radians();
+    let dx = -yaw_rad.sin() * pitch_rad.cos();
+    let dy = -pitch_off_rad.sin();
+    let dz = yaw_rad.cos() * pitch_rad.cos();
+    let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+    let speed = 0.5_f64;
+
+    let entity_id = server.allocate_entity_id();
+    let custom_effects = combat::custom_potion_effects_from_item(item).unwrap_or_default();
+    let pot = ActiveSplashPotion {
+        entity_id,
+        thrower_uuid: player.profile.uuid,
+        world_name: world_name.to_string(),
+        potion_damage: item.damage,
+        custom_effects,
+        x: loc.x,
+        y: eye_y - 0.1,
+        z: loc.z,
+        vx: (dx / len) * speed,
+        vy: (dy / len) * speed,
+        vz: (dz / len) * speed,
+        ticks_lived: 0,
+    };
+    let spawn_chunk = pot.location().chunk_pos();
+    let pkts = pot.spawn_packets();
+    server.splash_potions.insert(entity_id, pot);
+    server.broadcast_spawn_world_entity(world_name, entity_id, spawn_chunk, &pkts);
+    server.play_sound_world(world_name, "random.bow", loc, 0.5, 0.5);
+}
+
+/// Ignites `block::FIRE (51)` in the adjacent `AIR` cell when right-clicking a block face with
+/// Flint and Steel (`259`), firing cancellable `BlockPlaceEvent` and applying durability +
+/// Unbreaking (`34`) in Survival/Adventure.
+#[allow(clippy::too_many_arguments)]
+fn handle_flint_and_steel_use(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    world: &Arc<a05777mc_world::World>,
+    clicked_pos: BlockPos,
+    clicked_state: BlockState,
+    dir: Direction,
+    item: &ItemStack,
+    gamemode: GameMode,
+    loc: Location,
+) {
+    let valid_clicked_support =
+        !clicked_state.is_air() && !block::is_liquid(clicked_state.block_id());
+    let target_pos = clicked_pos.offset(dir);
+    if !(0..256).contains(&target_pos.y) {
+        player.send(PlayClientbound::BlockChange {
+            location: target_pos,
+            block_state: BlockState::AIR,
+        });
+        if valid_clicked_support {
+            record_cancelled_place_with_tx(
+                server,
+                player,
+                target_pos,
+                BlockState::AIR,
+                server.anticheat.elapsed_ms(),
+            );
+        }
+        resync_held_slot(player, gamemode);
+        return;
+    }
+
+    let Some(existing_target) = world.get_block_if_loaded_or_empty(target_pos) else {
+        resync_held_slot(player, gamemode);
+        return;
+    };
+
+    if !valid_clicked_support || !existing_target.is_air() {
+        player.send(PlayClientbound::BlockChange {
+            location: target_pos,
+            block_state: existing_target,
+        });
+        if valid_clicked_support {
+            record_cancelled_place_with_tx(
+                server,
+                player,
+                target_pos,
+                existing_target,
+                server.anticheat.elapsed_ms(),
+            );
+        }
+        resync_held_slot(player, gamemode);
+        return;
+    }
+
+    let mut ev = BlockPlaceEvent {
+        uuid: player.profile.uuid,
+        pos: target_pos,
+        placed_against: clicked_pos,
+        new_state: BlockState::new(block::FIRE, 0),
+        cancelled: false,
+    };
+    server.events.fire(&mut ev);
+
+    if *player.world.read() != world_name {
+        return;
+    }
+    if ev.cancelled {
+        let existing = world
+            .get_block_if_loaded_or_empty(target_pos)
+            .unwrap_or(BlockState::AIR);
+        player.send(PlayClientbound::BlockChange {
+            location: target_pos,
+            block_state: existing,
+        });
+        resync_held_slot(player, gamemode);
+        record_cancelled_place_with_tx(
+            server,
+            player,
+            target_pos,
+            existing,
+            server.anticheat.elapsed_ms(),
+        );
+        return;
+    }
+
+    let mut broke_item = false;
+    if matches!(gamemode, GameMode::Survival | GameMode::Adventure) {
+        let unbreaking_lvl = combat::enchant_level(Some(item), 34);
+        let should_damage = if unbreaking_lvl == 0 {
+            true
+        } else {
+            rand::thread_rng().gen_range(0..=u32::from(unbreaking_lvl)) == 0
+        };
+        let updated = {
+            let mut st = player.state.write();
+            let active_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+            if let Some(mut stack) = st.inventory.get_slot(active_idx).clone() {
+                if !stack.is_empty()
+                    && stack.item_id == 259
+                    && stack.damage == item.damage
+                    && stack.nbt_bytes == item.nbt_bytes
+                {
+                    let next = if should_damage {
+                        stack.damage = stack.damage.saturating_add(1);
+                        if stack.damage >= 64 {
+                            broke_item = true;
+                            None
+                        } else {
+                            Some(stack)
+                        }
+                    } else {
+                        Some(stack)
+                    };
+                    st.inventory.set_slot(active_idx, next.clone());
+                    Some((active_idx, next))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let Some((active_idx, next_item)) = updated else {
+            let existing = world
+                .get_block_if_loaded_or_empty(target_pos)
+                .unwrap_or(BlockState::AIR);
+            player.send(PlayClientbound::BlockChange {
+                location: target_pos,
+                block_state: existing,
+            });
+            resync_held_slot(player, gamemode);
+            return;
+        };
+        player.send(PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: active_idx as i16,
+            item: next_item.clone(),
+        });
+        server.broadcast_world_except(
+            world_name,
+            player.profile.uuid,
+            PlayClientbound::EntityEquipment {
+                entity_id: player.entity_id,
+                slot: 0,
+                item: next_item,
+            },
+        );
+    }
+
+    let _ = server.set_block_in(world_name, target_pos, ev.new_state);
+    let fire_loc = Location::new(
+        target_pos.x as f64 + 0.5,
+        target_pos.y as f64 + 0.5,
+        target_pos.z as f64 + 0.5,
+        0.0,
+        0.0,
+        false,
+    );
+    server.play_sound_world(world_name, "fire.ignite", fire_loc, 1.0, 1.0);
+    if broke_item {
+        server.play_sound_world(world_name, "random.break", loc, 0.8, 1.0);
     }
 }
 
@@ -4178,7 +4777,17 @@ fn handle_block_placement(
     });
 
     let Some(dir) = face_dir else {
-        // Right-clicking air (face = -1): start Bow / Consume / SwordBlock use if applicable.
+        // Right-clicking air (face = -1): Fishing Rod, Splash Potion, or Bow / Consume / SwordBlock.
+        if let Some(ref stack) = effective_item {
+            if !stack.is_empty() && stack.item_id == 346 {
+                handle_fishing_rod_use(server, player, &world_name);
+                return;
+            }
+            if combat::is_splash_potion(stack) {
+                handle_splash_potion_throw(server, player, &world_name, stack, gamemode);
+                return;
+            }
+        }
         try_start_active_item_use(server, player, effective_item.as_ref(), gamemode);
         return;
     };
@@ -4302,6 +4911,34 @@ fn handle_block_placement(
                 }
                 resync_held_slot(player, gamemode);
             }
+            return;
+        }
+    }
+
+    // Handle Fishing Rod (346), Splash Potion (373 with 0x4000), and Flint and Steel (259) on
+    // non-interactable block clicks in Survival, Adventure, and Creative.
+    if let Some(ref stack) = effective_item {
+        if !stack.is_empty() && stack.item_id == 346 {
+            handle_fishing_rod_use(server, player, &world_name);
+            return;
+        }
+        if combat::is_splash_potion(stack) {
+            handle_splash_potion_throw(server, player, &world_name, stack, gamemode);
+            return;
+        }
+        if !stack.is_empty() && stack.item_id == 259 {
+            handle_flint_and_steel_use(
+                server,
+                player,
+                &world_name,
+                &world,
+                location,
+                clicked_state,
+                dir,
+                stack,
+                gamemode,
+                loc,
+            );
             return;
         }
     }
@@ -4481,14 +5118,16 @@ fn handle_block_placement(
         let bx0 = target_pos.x as f64;
         let by0 = target_pos.y as f64;
         let bz0 = target_pos.z as f64;
-        // Core torso/head box for self so 1-tick stale `loc` during jump-pillaring (dy=0.42) or
-        // edge-bridging never falsely cancels legitimate placements.
-        let overlaps_self = (bx0 + 1.0) > (loc.x - 0.15)
-            && bx0 < (loc.x + 0.15)
+        // Inner body box for self: tightened horizontally (`±0.24`, leaving `0.06` margin for
+        // 1-tick stepping) and vertically (`[loc.y + 0.45, loc.y + 1.70]`) so rim-clipping
+        // self-placements are cleanly rejected while jump-pillaring (`dy=0.42`) and edge-bridging
+        // underneath feet continue to work seamlessly.
+        let overlaps_self = (bx0 + 1.0) > (loc.x - 0.24)
+            && bx0 < (loc.x + 0.24)
             && (by0 + 1.0) > (loc.y + 0.45)
-            && by0 < (loc.y + 1.55)
-            && (bz0 + 1.0) > (loc.z - 0.15)
-            && bz0 < (loc.z + 0.15);
+            && by0 < (loc.y + 1.70)
+            && (bz0 + 1.0) > (loc.z - 0.24)
+            && bz0 < (loc.z + 0.24);
         // Full 0.6 x 1.8 AABB overlap check against all OTHER alive non-spectator players in the world.
         let overlaps_other = !overlaps_self
             && server.players_in_world(&world_name).into_iter().any(|other| {
@@ -4678,6 +5317,11 @@ fn handle_block_placement(
                 viewer.send(pkt.clone());
             }
         }
+        server.refresh_connectable_neighbors_for_modern_viewers(
+            &world_name,
+            &world,
+            &[target_pos],
+        );
         if let Some((active_idx, next_item)) = survival_consumed {
             player.send(PlayClientbound::SetSlot {
                 window_id: 0,
@@ -7703,7 +8347,7 @@ mod tests {
             },
         );
         tokio::time::sleep(Duration::from_millis(180)).await;
-        for _ in 0..5 {
+        for _ in 0..7 {
             handle_play_packet(&inner, &player, PlayServerbound::Player { on_ground: true });
             tokio::time::sleep(Duration::from_millis(55)).await;
         }

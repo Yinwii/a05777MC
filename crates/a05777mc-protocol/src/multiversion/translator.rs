@@ -8,8 +8,9 @@ use crate::multiversion::chunk_translator::{
     block_entity_name_to_1_8_action, canonical_block_entity_name,
     convert_block_entity_nbt_for_version, encode_update_light_for_dimension,
     encode_update_light_with_sky_light, extract_sign_lines_from_nbt,
-    sign_lines_to_block_entity_nbt, translate_chunk_data_for_dimension,
-    translate_chunk_data_with_block_entities, translate_chunk_data_with_sky_light,
+    sign_lines_to_block_entity_nbt, translate_block_state_with_neighbors,
+    translate_chunk_data_for_dimension, translate_chunk_data_with_block_entities,
+    translate_chunk_data_with_neighbors, translate_chunk_data_with_sky_light,
 };
 use crate::multiversion::config_phase::{
     build_legacy_registry_codec_nbt_for_version_cached,
@@ -219,6 +220,7 @@ pub const fn is_stateless_play_clientbound(pkt: &PlayClientbound) -> bool {
             | PlayClientbound::UpdateSign { .. }
             | PlayClientbound::MultiBlockChange { .. }
             | PlayClientbound::BlockChange { .. }
+            | PlayClientbound::Effect { .. }
             | PlayClientbound::SoundEffect { .. }
             | PlayClientbound::Particle { .. }
             | PlayClientbound::ChangeGameState { .. }
@@ -947,6 +949,175 @@ impl VersionTranslator {
             w.write_u8(if self.compression_enabled { 0x02 } else { 0x00 });
         }
         (0x02, w.into_inner())
+    }
+
+    /// Translates a canonical 1.8.9 [`PlayClientbound`] packet into one or more wire `(packet_id, payload)` frames,
+    /// resolving cross-chunk and world-neighbor `1.13+` (`>= 393`) block states via `get_neighbor`
+    /// for `BlockChange`, `MultiBlockChange`, `ChunkData`, `ChunkDataWithBlockEntities`, and
+    /// `MapChunkBulk`.
+    ///
+    /// For `< 393` or any other packet variant, behaves identically to
+    /// [`Self::encode_play_clientbound`] without invoking `get_neighbor`.
+    pub fn encode_play_clientbound_with_neighbors<F>(
+        &mut self,
+        pkt: &PlayClientbound,
+        get_neighbor: F,
+    ) -> Result<Vec<(i32, Vec<u8>)>, ProtocolError>
+    where
+        F: Fn(BlockPos) -> Option<BlockState>,
+    {
+        let ver = self.version;
+        if !ver.uses_flattened_blocks() {
+            return self.encode_play_clientbound(pkt);
+        }
+        let ids = self.cb_ids;
+        match pkt {
+            PlayClientbound::BlockChange {
+                location,
+                block_state,
+            } => Ok(encode_block_change_with_neighbors(
+                *location,
+                *block_state,
+                ver,
+                get_neighbor,
+            )),
+            PlayClientbound::MultiBlockChange {
+                chunk_x,
+                chunk_z,
+                records,
+            } => Ok(encode_multi_block_change_with_neighbors(
+                *chunk_x,
+                *chunk_z,
+                records,
+                ver,
+                get_neighbor,
+            )),
+            PlayClientbound::ChunkData {
+                chunk_x,
+                chunk_z,
+                ground_up_continuous,
+                primary_bit_mask,
+                data,
+            } => {
+                let mut out = Vec::with_capacity(2);
+                if *primary_bit_mask == 0 && data.is_empty() {
+                    out.push((
+                        ids.unload_chunk,
+                        encode_unload_chunk_payload(*chunk_x, *chunk_z, ver),
+                    ));
+                } else {
+                    if (477..=756).contains(&ver.protocol) && ids.update_light != NO_PACKET_ID {
+                        let light = encode_update_light_for_dimension(
+                            ver,
+                            self.current_dimension,
+                            *chunk_x,
+                            *chunk_z,
+                            *primary_bit_mask,
+                            data,
+                        )?;
+                        out.push((ids.update_light, light));
+                    }
+                    let payload = translate_chunk_data_with_neighbors(
+                        ver,
+                        self.current_dimension,
+                        self.current_dimension == Dimension::Overworld,
+                        *chunk_x,
+                        *chunk_z,
+                        *ground_up_continuous,
+                        *primary_bit_mask,
+                        data,
+                        &[],
+                        get_neighbor,
+                    )?;
+                    out.push((ids.chunk_data, payload));
+                }
+                Ok(out)
+            }
+            PlayClientbound::ChunkDataWithBlockEntities {
+                chunk_x,
+                chunk_z,
+                ground_up_continuous,
+                primary_bit_mask,
+                data,
+                block_entities,
+            } => {
+                let mut out = Vec::with_capacity(2);
+                if *primary_bit_mask == 0 && data.is_empty() {
+                    out.push((
+                        ids.unload_chunk,
+                        encode_unload_chunk_payload(*chunk_x, *chunk_z, ver),
+                    ));
+                } else {
+                    if (477..=756).contains(&ver.protocol) && ids.update_light != NO_PACKET_ID {
+                        let light = encode_update_light_for_dimension(
+                            ver,
+                            self.current_dimension,
+                            *chunk_x,
+                            *chunk_z,
+                            *primary_bit_mask,
+                            data,
+                        )?;
+                        out.push((ids.update_light, light));
+                    }
+                    let payload = translate_chunk_data_with_neighbors(
+                        ver,
+                        self.current_dimension,
+                        self.current_dimension == Dimension::Overworld,
+                        *chunk_x,
+                        *chunk_z,
+                        *ground_up_continuous,
+                        *primary_bit_mask,
+                        data,
+                        block_entities,
+                        get_neighbor,
+                    )?;
+                    out.push((ids.chunk_data, payload));
+                }
+                Ok(out)
+            }
+            PlayClientbound::MapChunkBulk {
+                sky_light_sent,
+                columns,
+            } => {
+                let mut out = Vec::with_capacity(columns.len() * 2);
+                for col in columns {
+                    if col.primary_bit_mask == 0 && col.data.is_empty() {
+                        out.push((
+                            ids.unload_chunk,
+                            encode_unload_chunk_payload(col.chunk_x, col.chunk_z, ver),
+                        ));
+                    } else {
+                        if (477..=756).contains(&ver.protocol) && ids.update_light != NO_PACKET_ID {
+                            let light = encode_update_light_with_sky_light(
+                                ver,
+                                self.current_dimension,
+                                *sky_light_sent,
+                                col.chunk_x,
+                                col.chunk_z,
+                                col.primary_bit_mask,
+                                &col.data,
+                            )?;
+                            out.push((ids.update_light, light));
+                        }
+                        let payload = translate_chunk_data_with_neighbors(
+                            ver,
+                            self.current_dimension,
+                            *sky_light_sent,
+                            col.chunk_x,
+                            col.chunk_z,
+                            true,
+                            col.primary_bit_mask,
+                            &col.data,
+                            &[],
+                            &get_neighbor,
+                        )?;
+                        out.push((ids.chunk_data, payload));
+                    }
+                }
+                Ok(out)
+            }
+            _ => self.encode_play_clientbound(pkt),
+        }
     }
 
     /// Translates a canonical 1.8.9 [`PlayClientbound`] packet into one or more wire `(packet_id, payload)` frames.
@@ -1695,6 +1866,19 @@ impl VersionTranslator {
                     w.write_i16(vz);
                 }
                 out.push((ids.spawn_object, w.into_inner()));
+                if *kind == 73 && *data != 0 && ids.entity_metadata != NO_PACKET_ID {
+                    // 1.9–26.4.1+: ThrownPotion ignores SpawnObject.data and renders default blue
+                    // water unless a trailing EntityMetadata sets DATA_ITEM_STACK to the splash
+                    // potion ItemStack (with 0x4000 splash bit guaranteed).
+                    let slot = Some(ItemStack::new(373, 1, (*data as i16) | 0x4000));
+                    let mut mw = PacketWriter::new();
+                    mw.write_varint(entity_id.0);
+                    mw.write_u8(thrown_item_slot_index(ver));
+                    mw.write_varint(modern_slot_type_id(ver));
+                    encode_slot(&mut mw, &slot, ver);
+                    mw.write_u8(0xFF);
+                    out.push((ids.entity_metadata, mw.into_inner()));
+                }
             }
             PlayClientbound::SpawnMob {
                 entity_id,
@@ -2470,39 +2654,24 @@ impl VersionTranslator {
                 chunk_z,
                 records,
             } => {
-                out.extend(encode_multi_block_change(*chunk_x, *chunk_z, records, ver));
-                if (335..=340).contains(&ver.protocol) {
-                    for rec in records {
-                        if rec.block_state.block_id() == 26 {
-                            let pos = BlockPos::new(
-                                *chunk_x * 16 + rec.local_x() as i32,
-                                rec.y as i32,
-                                *chunk_z * 16 + rec.local_z() as i32,
-                            );
-                            out.push(encode_1_12_red_bed_block_entity(
-                                pos,
-                                ver,
-                                ids.update_block_entity,
-                            ));
-                        }
-                    }
-                }
+                out.extend(encode_multi_block_change_with_neighbors(
+                    *chunk_x,
+                    *chunk_z,
+                    records,
+                    ver,
+                    |_| None,
+                ));
             }
             PlayClientbound::BlockChange {
                 location,
                 block_state,
             } => {
-                let mut w = PacketWriter::new();
-                write_versioned_position(&mut w, *location, ver);
-                w.write_varint(translate_block_state(*block_state, ver));
-                out.push((ids.block_change, w.into_inner()));
-                if (335..=340).contains(&ver.protocol) && block_state.block_id() == 26 {
-                    out.push(encode_1_12_red_bed_block_entity(
-                        *location,
-                        ver,
-                        ids.update_block_entity,
-                    ));
-                }
+                out.extend(encode_block_change_with_neighbors(
+                    *location,
+                    *block_state,
+                    ver,
+                    |_| None,
+                ));
             }
             PlayClientbound::Explosion {
                 x,
@@ -2678,6 +2847,33 @@ impl VersionTranslator {
                         }
                     }
                 }
+            }
+            PlayClientbound::Effect {
+                effect_id,
+                location,
+                data,
+                disable_relative_volume,
+            } => {
+                if ids.effect == NO_PACKET_ID {
+                    return Ok(Vec::new());
+                }
+                let (wire_effect_id, wire_data) = if *effect_id == 2002 {
+                    let (rgb, is_instant) = legacy_potion_damage_splash_color(*data);
+                    let wire_id = if ver.protocol >= 477 && is_instant {
+                        2007
+                    } else {
+                        2002
+                    };
+                    (wire_id, rgb)
+                } else {
+                    (*effect_id, *data)
+                };
+                let mut w = PacketWriter::new();
+                w.write_i32(wire_effect_id);
+                write_versioned_position(&mut w, *location, ver);
+                w.write_i32(wire_data);
+                w.write_bool(*disable_relative_volume);
+                out.push((ids.effect, w.into_inner()));
             }
             PlayClientbound::SoundEffect {
                 sound_name,
@@ -5572,24 +5768,104 @@ fn encode_respawn(
     w.into_inner()
 }
 
-fn encode_multi_block_change(
+/// Encodes a single `BlockChange` packet (plus the `1.12–1.12.2` red-bed `UpdateBlockEntity`
+/// follow-up when placing a bed) for any protocol version `47..=779+`, resolving neighbor-dependent
+/// `1.13+` (`>= 393`) block states via `get_neighbor`.
+///
+/// - For `< 393` (`1.8.9–1.12.2`), emits the legacy `(id << 4) | meta` value without querying
+///   `get_neighbor`.
+/// - For `>= 393` (`1.13–26.4.1+`), uses [`translate_block_state_with_neighbors`] so fences,
+///   cobblestone walls, iron bars, glass panes, corner stairs, double chests, upper/lower door
+///   halves, fence gates, snowy blocks, vines, fire, redstone wire, and tripwire match
+///   `ChunkData` state IDs 1:1.
+pub fn encode_block_change_with_neighbors<F>(
+    location: BlockPos,
+    block_state: BlockState,
+    ver: ProtocolVersion,
+    get_neighbor: F,
+) -> Vec<(i32, Vec<u8>)>
+where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
+    let ids = ver.clientbound_ids_ref();
+    let mut w = PacketWriter::new();
+    write_versioned_position(&mut w, location, ver);
+    w.write_varint(translate_block_state_with_neighbors(
+        block_state,
+        location,
+        ver,
+        get_neighbor,
+    ));
+    let mut out = Vec::with_capacity(2);
+    out.push((ids.block_change, w.into_inner()));
+    if (335..=340).contains(&ver.protocol) && block_state.block_id() == 26 {
+        out.push(encode_1_12_red_bed_block_entity(
+            location,
+            ver,
+            ids.update_block_entity,
+        ));
+    }
+    out
+}
+
+/// Encodes one or more `MultiBlockChange` packets (plus `1.12–1.12.2` red-bed `UpdateBlockEntity`
+/// follow-ups when applicable) for any protocol version `47..=779+`, resolving neighbor-dependent
+/// `1.13+` (`>= 393`) block states via `get_neighbor`.
+///
+/// Handles both the `< 1.16.2` (`< 751`) chunk-wide format and the `1.16.2+` (`>= 751`)
+/// per-section packed `VarLong` format (including `suppress_light_updates` on `751..=762` and
+/// its removal on `>= 763`).
+pub fn encode_multi_block_change_with_neighbors<F>(
     chunk_x: i32,
     chunk_z: i32,
     records: &[BlockChangeRecord],
     ver: ProtocolVersion,
-) -> Vec<(i32, Vec<u8>)> {
+    get_neighbor: F,
+) -> Vec<(i32, Vec<u8>)>
+where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
     let ids = ver.clientbound_ids_ref();
+    let base_x = chunk_x.wrapping_mul(16);
+    let base_z = chunk_z.wrapping_mul(16);
     if ver.protocol < 751 {
         let mut w = PacketWriter::new();
         w.write_i32(chunk_x);
         w.write_i32(chunk_z);
         w.write_varint(records.len() as i32);
         for rec in records {
+            let pos = BlockPos::new(
+                base_x.wrapping_add(i32::from(rec.local_x())),
+                i32::from(rec.y),
+                base_z.wrapping_add(i32::from(rec.local_z())),
+            );
             w.write_u8(rec.horizontal_pos);
             w.write_u8(rec.y);
-            w.write_varint(translate_block_state(rec.block_state, ver));
+            w.write_varint(translate_block_state_with_neighbors(
+                rec.block_state,
+                pos,
+                ver,
+                &get_neighbor,
+            ));
         }
-        return vec![(ids.multi_block_change, w.into_inner())];
+        let mut out = vec![(ids.multi_block_change, w.into_inner())];
+        if (335..=340).contains(&ver.protocol) {
+            for rec in records {
+                if rec.block_state.block_id() == 26 {
+                    let pos = BlockPos::new(
+                        base_x.wrapping_add(i32::from(rec.local_x())),
+                        i32::from(rec.y),
+                        base_z.wrapping_add(i32::from(rec.local_z())),
+                    );
+                    out.push(encode_1_12_red_bed_block_entity(
+                        pos,
+                        ver,
+                        ids.update_block_entity,
+                    ));
+                }
+            }
+        }
+        return out;
     }
 
     // 1.16.2+: group by section_y
@@ -5615,7 +5891,14 @@ fn encode_multi_block_change(
         }
         w.write_varint(recs.len() as i32);
         for rec in recs {
-            let state = translate_block_state(rec.block_state, ver) as i64;
+            let pos = BlockPos::new(
+                base_x.wrapping_add(i32::from(rec.local_x())),
+                i32::from(rec.y),
+                base_z.wrapping_add(i32::from(rec.local_z())),
+            );
+            let state =
+                translate_block_state_with_neighbors(rec.block_state, pos, ver, &get_neighbor)
+                    as i64;
             let lx = rec.local_x() as i64;
             let ly = (rec.y & 0x0F) as i64;
             let lz = rec.local_z() as i64;
@@ -6373,6 +6656,35 @@ const fn item_entity_slot_index(ver: ProtocolVersion) -> u8 {
         6
     } else {
         5
+    }
+}
+
+/// `ThrownItemProjectile` / `ThrownPotion` / `ThrownSplashPotion` `DATA_ITEM_STACK` metadata index.
+///
+/// Shares the exact `Entity` base-field offset with `ItemEntity` across all `1.9–26.4.1+` eras:
+/// `5` (`1.9–1.9.4`), `6` (`1.10–1.13.2`, +`NoGravity`), `7` (`1.14–1.16.5`, +`Pose`),
+/// `8` (`1.17–26.4.1+`, +`TicksFrozen`).
+const fn thrown_item_slot_index(ver: ProtocolVersion) -> u8 {
+    item_entity_slot_index(ver)
+}
+
+/// Maps a 1.8.9 splash potion damage value (`Effect` `2002` data) to `(rgb_color, is_instant)`.
+const fn legacy_potion_damage_splash_color(damage: i32) -> (i32, bool) {
+    match damage & 0x0F {
+        1 => (0xCD5CAB, false),  // Regeneration
+        2 => (0x7CAFC6, false),  // Swiftness / Speed
+        3 => (0xE49A3A, false),  // Fire Resistance
+        4 => (0x4E9331, false),  // Poison
+        5 => (0xF82423, true),   // Instant Health (Healing)
+        6 => (0x1F1FA1, false),  // Night Vision
+        8 => (0x484D48, false),  // Weakness
+        9 => (0x932423, false),  // Strength
+        10 => (0x5A6C81, false), // Slowness
+        11 => (0x22FF4C, false), // Leaping
+        12 => (0x430A09, true),  // Instant Damage (Harming)
+        13 => (0x2E5299, false), // Water Breathing
+        14 => (0x7F8392, false), // Invisibility
+        _ => (0x385DC6, false),  // Water / default
     }
 }
 
@@ -12377,6 +12689,12 @@ mod tests {
                 volume: 1.0,
                 pitch: 63,
             },
+            PlayClientbound::Effect {
+                effect_id: 2002,
+                location: BlockPos::new(10, 64, -5),
+                data: 16421,
+                disable_relative_volume: false,
+            },
         ];
 
         for ver in [
@@ -13569,5 +13887,493 @@ mod tests {
                 max: 1024
             })
         ));
+    }
+
+    #[test]
+    fn effect_packet_translates_splash_potions_and_blockpos_across_all_protocols() {
+        let mut protocols: Vec<i32> = (47..=ProtocolVersion::LATEST_KNOWN_PROTOCOL)
+            .filter(|&p| ProtocolVersion::is_known_protocol(p))
+            .collect();
+        protocols.push(ProtocolVersion::LATEST_KNOWN_PROTOCOL + 1);
+
+        let pos = BlockPos::new(-123, 65, 456);
+        let legacy_packed = pos.to_packed_i64();
+        let modern_packed = ((pos.x as i64 & 0x3FF_FFFF) << 38)
+            | ((pos.z as i64 & 0x3FF_FFFF) << 12)
+            | (pos.y as i64 & 0xFFF);
+        assert_ne!(legacy_packed, modern_packed);
+
+        let potion_cases: &[(i32, i32, bool)] = &[
+            (16421, 0xF82423, true),  // Splash Healing II
+            (16389, 0xF82423, true),  // Splash Healing I
+            (16428, 0x430A09, true),  // Splash Harming II
+            (16418, 0x7CAFC6, false), // Splash Speed II
+            (16386, 0x7CAFC6, false), // Splash Speed I
+            (16451, 0xE49A3A, false), // Splash Fire Resistance
+            (16387, 0xE49A3A, false), // Splash Fire Resistance I
+            (16417, 0xCD5CAB, false), // Splash Regeneration II
+            (16420, 0x4E9331, false), // Splash Poison II
+            (16458, 0x5A6C81, false), // Splash Slowness
+            (16456, 0x484D48, false), // Splash Weakness
+            (16425, 0x932423, false), // Splash Strength II
+            (16384, 0x385DC6, false), // Splash Water (default blue)
+        ];
+
+        for p in protocols {
+            let ver = ProtocolVersion::from_protocol(p).unwrap();
+            let cb = ver.clientbound_ids();
+            let mut tr = VersionTranslator::new(ver);
+
+            for &(legacy_damage, expected_rgb, is_instant) in potion_cases {
+                let pkt = PlayClientbound::Effect {
+                    effect_id: 2002,
+                    location: pos,
+                    data: legacy_damage,
+                    disable_relative_volume: false,
+                };
+                assert!(is_stateless_play_clientbound(&pkt));
+                let frames = tr.encode_play_clientbound(&pkt).unwrap();
+                assert_eq!(frames.len(), 1, "Effect must emit 1 frame on {ver}");
+                let (pid, payload) = &frames[0];
+                assert_eq!(*pid, cb.effect, "Effect packet ID mismatch on {ver}");
+                assert_eq!(payload.len(), 17, "Effect payload must be 17 bytes on {ver}");
+
+                let mut r = PacketReader::new(payload);
+                let wire_eff = r.read_i32().unwrap();
+                let raw_pos = r.read_i64().unwrap();
+                let wire_data = r.read_i32().unwrap();
+                let wire_global = r.read_bool().unwrap();
+                assert!(r.is_empty());
+
+                let expected_eff = if p == 47 {
+                    2002
+                } else if p >= 477 && is_instant {
+                    2007
+                } else {
+                    2002
+                };
+                let expected_data = if p == 47 { legacy_damage } else { expected_rgb };
+                assert_eq!(wire_eff, expected_eff, "effect_id for dmg={legacy_damage} on {ver}");
+                assert_eq!(wire_data, expected_data, "data for dmg={legacy_damage} on {ver}");
+                assert!(!wire_global);
+
+                let expected_packed = if p >= 477 { modern_packed } else { legacy_packed };
+                assert_eq!(raw_pos, expected_packed, "packed BlockPos bit layout on {ver}");
+                let mut pos_r = PacketReader::new(&payload[4..12]);
+                assert_eq!(read_versioned_position(&mut pos_r, ver).unwrap(), pos);
+            }
+
+            // Non-2002 level events pass effect_id, data, and disable_relative_volume unchanged.
+            let passthrough = PlayClientbound::Effect {
+                effect_id: 1013,
+                location: pos,
+                data: 7,
+                disable_relative_volume: true,
+            };
+            let frames = tr.encode_play_clientbound(&passthrough).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, cb.effect);
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_i32().unwrap(), 1013);
+            assert_eq!(read_versioned_position(&mut r, ver).unwrap(), pos);
+            assert_eq!(r.read_i32().unwrap(), 7);
+            assert!(r.read_bool().unwrap());
+            assert!(r.is_empty());
+        }
+    }
+
+    #[test]
+    fn spawn_object_splash_potion_synthesizes_metadata_across_all_protocols() {
+        use crate::multiversion::items::decode_slot;
+        use crate::packets::object_type;
+
+        let mut protocols: Vec<i32> = (47..=ProtocolVersion::LATEST_KNOWN_PROTOCOL)
+            .filter(|&p| ProtocolVersion::is_known_protocol(p))
+            .collect();
+        protocols.push(ProtocolVersion::LATEST_KNOWN_PROTOCOL + 1);
+
+        let heal_potion = PlayClientbound::SpawnObject {
+            entity_id: EntityId(77),
+            kind: object_type::SPLASH_POTION,
+            x: 320,
+            y: 2080,
+            z: -320,
+            pitch: 4,
+            yaw: -16,
+            data: 16421,
+            velocity: Some((200, 100, -150)),
+        };
+        assert!(!is_stateless_play_clientbound(&heal_potion));
+
+        let empty_potion = PlayClientbound::SpawnObject {
+            entity_id: EntityId(78),
+            kind: object_type::SPLASH_POTION,
+            x: 320,
+            y: 2080,
+            z: -320,
+            pitch: 0,
+            yaw: 0,
+            data: 0,
+            velocity: None,
+        };
+
+        for p in protocols {
+            let ver = ProtocolVersion::from_protocol(p).unwrap();
+            let cb = ver.clientbound_ids();
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&heal_potion).unwrap();
+
+            if p == 47 {
+                // Native 1.8.9 renders red splash healing directly from SpawnObject.data.
+                assert_eq!(frames.len(), 1, "1.8.9 should emit only SpawnObject");
+                assert_eq!(frames[0].0, 0x0E);
+                let mut r = PacketReader::new(&frames[0].1);
+                assert_eq!(r.read_varint().unwrap(), 77);
+                assert_eq!(r.read_i8().unwrap(), 73);
+                assert_eq!(r.read_i32().unwrap(), 320);
+                assert_eq!(r.read_i32().unwrap(), 2080);
+                assert_eq!(r.read_i32().unwrap(), -320);
+                assert_eq!(r.read_i8().unwrap(), 4);
+                assert_eq!(r.read_i8().unwrap(), -16);
+                assert_eq!(r.read_i32().unwrap(), 16421);
+                assert_eq!(r.read_i16().unwrap(), 200);
+                assert_eq!(r.read_i16().unwrap(), 100);
+                assert_eq!(r.read_i16().unwrap(), -150);
+                assert!(r.is_empty());
+            } else {
+                // 1.9–26.4.1+: SpawnObject + synthesized EntityMetadata(DATA_ITEM_STACK).
+                assert_eq!(
+                    frames.len(),
+                    2,
+                    "expected SpawnObject + synthesized EntityMetadata on {ver}"
+                );
+                assert_eq!(frames[0].0, cb.spawn_object, "frame 0 packet ID on {ver}");
+                assert_eq!(frames[1].0, cb.entity_metadata, "frame 1 packet ID on {ver}");
+
+                // Verify SpawnObject entity type ID.
+                let mut sr = PacketReader::new(&frames[0].1);
+                assert_eq!(sr.read_varint().unwrap(), 77);
+                let _uuid = sr.read_uuid().unwrap();
+                if p >= 477 {
+                    assert_eq!(
+                        sr.read_varint().unwrap(),
+                        generated::object_type_to_wire(p, 73),
+                        "splash_potion entity type on {ver}"
+                    );
+                } else {
+                    assert_eq!(sr.read_i8().unwrap(), 73, "legacy object kind on {ver}");
+                }
+
+                // Verify synthesized EntityMetadata entry index, serializer type, Slot payload, terminator.
+                let mut mr = PacketReader::new(&frames[1].1);
+                assert_eq!(mr.read_varint().unwrap(), 77, "metadata entity_id on {ver}");
+                let expected_idx = if p >= 755 {
+                    8
+                } else if p >= 477 {
+                    7
+                } else if p >= 210 {
+                    6
+                } else {
+                    5
+                };
+                assert_eq!(mr.read_u8().unwrap(), expected_idx, "DATA_ITEM_STACK index on {ver}");
+                let expected_type = if p >= 761 {
+                    7
+                } else if p >= 393 {
+                    6
+                } else {
+                    5
+                };
+                assert_eq!(
+                    mr.read_varint().unwrap(),
+                    expected_type,
+                    "Slot metadata serializer ID on {ver}"
+                );
+                let decoded_slot = decode_slot(&mut mr, ver)
+                    .unwrap_or_else(|e| panic!("failed to decode synthesized potion slot on {ver}: {e}"))
+                    .expect("synthesized potion slot must be present");
+                assert_eq!(decoded_slot.item_id, 373, "potion item_id on {ver}");
+                assert_eq!(decoded_slot.count, 1, "potion count on {ver}");
+                assert_eq!(
+                    decoded_slot.damage, 16421,
+                    "strong_healing splash damage round-trip on {ver}"
+                );
+                assert_eq!(mr.read_u8().unwrap(), 0xFF, "metadata terminator on {ver}");
+                assert!(mr.is_empty(), "trailing bytes in synthesized metadata on {ver}");
+
+                // data == 0 must NOT synthesize trailing EntityMetadata.
+                let empty_frames = tr.encode_play_clientbound(&empty_potion).unwrap();
+                assert_eq!(
+                    empty_frames.len(),
+                    1,
+                    "data=0 splash potion must not synthesize EntityMetadata on {ver}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encode_block_change_and_multi_block_change_with_neighbors_across_all_versions() {
+        // World containing a connected fence, a straight wall (up=false), an open upper door half,
+        // an outer corner stair, and a double chest at negative coordinates.
+        let fence_pos = BlockPos::new(-16, 64, -32);
+        let wall_pos = BlockPos::new(-15, 64, -32);
+        let door_lower_pos = BlockPos::new(-14, 64, -32);
+        let door_upper_pos = BlockPos::new(-14, 65, -32);
+        let stair_pos = BlockPos::new(-12, 64, -32);
+        let chest_pos = BlockPos::new(-9, 64, -32);
+
+        let mut world = HashMap::new();
+        world.insert(fence_pos, BlockState::new(85, 0));
+        world.insert(BlockPos::new(-17, 64, -32), BlockState::new(165, 0)); // slime West
+        world.insert(BlockPos::new(-16, 64, -33), BlockState::new(88, 0)); // soul_sand North
+
+        world.insert(wall_pos, BlockState::new(139, 0));
+        world.insert(BlockPos::new(-15, 64, -33), BlockState::new(139, 0)); // wall North
+        world.insert(BlockPos::new(-15, 64, -31), BlockState::new(139, 0)); // wall South
+
+        world.insert(door_lower_pos, BlockState::new(64, 1 | 4)); // South, open
+        world.insert(door_upper_pos, BlockState::new(64, 8 | 1)); // upper, hinge Right
+
+        world.insert(stair_pos, BlockState::new(53, 0)); // East-facing oak stair
+        world.insert(BlockPos::new(-11, 64, -32), BlockState::new(53, 2)); // South-facing front stair -> OuterRight
+
+        world.insert(chest_pos, BlockState::new(54, 3)); // South-facing chest
+        world.insert(BlockPos::new(-8, 64, -32), BlockState::new(54, 3)); // East partner -> ChestType::Right
+
+        let lookup = |p: BlockPos| world.get(&p).copied();
+
+        let all_versions = [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_9_4,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_13,
+            ProtocolVersion::V1_13_2,
+            ProtocolVersion::V1_14_4,
+            ProtocolVersion::V1_16,
+            ProtocolVersion::V1_16_4,
+            ProtocolVersion::V1_17_1,
+            ProtocolVersion::V1_18_2,
+            ProtocolVersion::V1_19_4,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_20_6,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_1,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
+        ];
+
+        let cases = [
+            (fence_pos, world[&fence_pos], "connected fence"),
+            (wall_pos, world[&wall_pos], "straight cobblestone wall"),
+            (door_upper_pos, world[&door_upper_pos], "open upper door half"),
+            (chest_pos, world[&chest_pos], "double chest"),
+            (stair_pos, world[&stair_pos], "outer corner stair"),
+        ];
+
+        for ver in all_versions {
+            let ids = ver.clientbound_ids_ref();
+            let mut tr = VersionTranslator::new(ver);
+
+            // 1. Single BlockChange wire verification across ALL protocol versions
+            for &(pos, st, label) in &cases {
+                let frames = encode_block_change_with_neighbors(pos, st, ver, lookup);
+                assert_eq!(frames.len(), 1, "{label} on {ver}");
+                assert_eq!(frames[0].0, ids.block_change, "{label} packet_id on {ver}");
+
+                let mut r = PacketReader::new(&frames[0].1);
+                let dec_pos = read_versioned_position(&mut r, ver).unwrap();
+                let dec_state = r.read_varint().unwrap();
+                assert!(r.is_empty(), "trailing bytes in BlockChange for {label} on {ver}");
+                assert_eq!(dec_pos, pos, "{label} pos round-trip on {ver}");
+
+                let expected_state = translate_block_state_with_neighbors(st, pos, ver, lookup);
+                assert_eq!(dec_state, expected_state, "{label} state ID on {ver}");
+
+                if ver.uses_flattened_blocks() {
+                    // Must differ from naive neighborless translation!
+                    assert_ne!(
+                        dec_state,
+                        translate_block_state(st, ver),
+                        "{label} on {ver} must include neighbor-resolved state"
+                    );
+                } else {
+                    assert_eq!(dec_state, st.0 as i32, "legacy {label} on {ver}");
+                }
+
+                // VersionTranslator::encode_play_clientbound_with_neighbors must match byte-for-byte
+                let via_tr = tr
+                    .encode_play_clientbound_with_neighbors(
+                        &PlayClientbound::BlockChange {
+                            location: pos,
+                            block_state: st,
+                        },
+                        lookup,
+                    )
+                    .unwrap();
+                assert_eq!(via_tr, frames, "VersionTranslator BlockChange mismatch on {ver}");
+            }
+
+            // 2. MultiBlockChange wire verification across ALL protocol versions
+            //    All 5 blocks lie in chunk (-1, -2), section 4 (y = 64..65).
+            let records: Vec<BlockChangeRecord> = cases
+                .iter()
+                .map(|&(pos, st, _)| {
+                    BlockChangeRecord::new(
+                        pos.x.rem_euclid(16) as u8,
+                        pos.y as u8,
+                        pos.z.rem_euclid(16) as u8,
+                        st,
+                    )
+                })
+                .collect();
+            let mbc_frames =
+                encode_multi_block_change_with_neighbors(-1, -2, &records, ver, lookup);
+            assert_eq!(mbc_frames.len(), 1, "single section MultiBlockChange on {ver}");
+            assert_eq!(mbc_frames[0].0, ids.multi_block_change);
+
+            let mut mr = PacketReader::new(&mbc_frames[0].1);
+            if ver.protocol < 751 {
+                assert_eq!(mr.read_i32().unwrap(), -1);
+                assert_eq!(mr.read_i32().unwrap(), -2);
+                assert_eq!(mr.read_varint().unwrap() as usize, cases.len());
+                for &(pos, st, label) in &cases {
+                    let horiz = mr.read_u8().unwrap();
+                    let y = mr.read_u8().unwrap();
+                    let wire_state = mr.read_varint().unwrap();
+                    assert_eq!(horiz >> 4, pos.x.rem_euclid(16) as u8);
+                    assert_eq!(horiz & 0x0F, pos.z.rem_euclid(16) as u8);
+                    assert_eq!(y, pos.y as u8);
+                    assert_eq!(
+                        wire_state,
+                        translate_block_state_with_neighbors(st, pos, ver, lookup),
+                        "MultiBlockChange {label} on {ver}"
+                    );
+                }
+            } else {
+                let sec_pos = mr.read_i64().unwrap();
+                assert_eq!((sec_pos >> 42) as i32, -1);
+                assert_eq!(((sec_pos << 22) >> 42) as i32, -2);
+                assert_eq!(((sec_pos << 44) >> 44) as i32, 4);
+                if ver.protocol < 763 {
+                    assert!(!mr.read_bool().unwrap()); // suppress_light_updates
+                }
+                assert_eq!(mr.read_varint().unwrap() as usize, cases.len());
+                for &(pos, st, label) in &cases {
+                    let packed = mr.read_varlong().unwrap() as u64;
+                    let wire_state = (packed >> 12) as i32;
+                    let lx = ((packed >> 8) & 0x0F) as u8;
+                    let lz = ((packed >> 4) & 0x0F) as u8;
+                    let ly = (packed & 0x0F) as u8;
+                    assert_eq!(lx, pos.x.rem_euclid(16) as u8);
+                    assert_eq!(lz, pos.z.rem_euclid(16) as u8);
+                    assert_eq!(ly, (pos.y & 0x0F) as u8);
+                    assert_eq!(
+                        wire_state,
+                        translate_block_state_with_neighbors(st, pos, ver, lookup),
+                        "MultiBlockChange {label} on {ver}"
+                    );
+                }
+            }
+            assert!(mr.is_empty(), "trailing bytes in MultiBlockChange on {ver}");
+
+            let via_tr_mbc = tr
+                .encode_play_clientbound_with_neighbors(
+                    &PlayClientbound::MultiBlockChange {
+                        chunk_x: -1,
+                        chunk_z: -2,
+                        records: records.clone(),
+                    },
+                    lookup,
+                )
+                .unwrap();
+            assert_eq!(via_tr_mbc, mbc_frames);
+        }
+
+        // 3. 1.12.2 red bed BlockChange & MultiBlockChange must preserve UpdateBlockEntity follow-up
+        let bed_pos = BlockPos::new(1, 64, 2);
+        let bed_bc = encode_block_change_with_neighbors(
+            bed_pos,
+            BlockState::new(26, 0),
+            ProtocolVersion::V1_12_2,
+            |_| None,
+        );
+        assert_eq!(bed_bc.len(), 2);
+        assert_eq!(bed_bc[0].0, ProtocolVersion::V1_12_2.clientbound_ids_ref().block_change);
+        assert_eq!(
+            bed_bc[1].0,
+            ProtocolVersion::V1_12_2.clientbound_ids_ref().update_block_entity
+        );
+
+        let bed_mbc = encode_multi_block_change_with_neighbors(
+            0,
+            0,
+            &[BlockChangeRecord::new(1, 64, 2, BlockState::new(26, 0))],
+            ProtocolVersion::V1_12_2,
+            |_| None,
+        );
+        assert_eq!(bed_mbc.len(), 2);
+        assert_eq!(
+            bed_mbc[0].0,
+            ProtocolVersion::V1_12_2.clientbound_ids_ref().multi_block_change
+        );
+        assert_eq!(
+            bed_mbc[1].0,
+            ProtocolVersion::V1_12_2.clientbound_ids_ref().update_block_entity
+        );
+
+        // 4. VersionTranslator::encode_play_clientbound_with_neighbors on ChunkData matches
+        //    translate_chunk_data_with_neighbors (including UpdateLight on 1.16.4)
+        let mut sec0 = vec![BlockState::AIR; 4096];
+        let fence_idx = (4 << 8) | (2 << 4) | 15; // (15, 4, 2) on East seam of chunk (0, 0)
+        sec0[fence_idx] = BlockState::new(85, 0);
+        let mut raw_chunk = Vec::with_capacity(8192 + 2048 + 2048 + 256);
+        for st in &sec0 {
+            raw_chunk.extend_from_slice(&st.0.to_le_bytes());
+        }
+        raw_chunk.extend_from_slice(&[0u8; 2048]);
+        raw_chunk.extend_from_slice(&[0xFFu8; 2048]);
+        raw_chunk.extend_from_slice(&[1u8; 256]);
+
+        let ext_lookup = |p: BlockPos| (p == BlockPos::new(16, 4, 2)).then_some(BlockState::new(1, 0));
+        let chunk_pkt = PlayClientbound::ChunkData {
+            chunk_x: 0,
+            chunk_z: 0,
+            ground_up_continuous: true,
+            primary_bit_mask: 0x0001,
+            data: raw_chunk.clone(),
+        };
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_13_2,
+            ProtocolVersion::V1_16_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            let mut tr = VersionTranslator::new(ver);
+            let with_nb = tr
+                .encode_play_clientbound_with_neighbors(&chunk_pkt, ext_lookup)
+                .unwrap();
+            let without_nb = tr.encode_play_clientbound(&chunk_pkt).unwrap();
+            if (477..=756).contains(&ver.protocol) {
+                assert_eq!(with_nb.len(), 2, "UpdateLight + ChunkData on {ver}");
+                assert_eq!(with_nb[0].0, ver.clientbound_ids_ref().update_light);
+                assert_eq!(with_nb[1].0, ver.clientbound_ids_ref().chunk_data);
+                assert_ne!(with_nb[1].1, without_nb[1].1, "seam neighbor must change chunk bytes on {ver}");
+            } else {
+                assert_eq!(with_nb.len(), 1);
+                assert_eq!(with_nb[0].0, ver.clientbound_ids_ref().chunk_data);
+                if ver.uses_flattened_blocks() {
+                    assert_ne!(
+                        with_nb[0].1, without_nb[0].1,
+                        "seam neighbor must change chunk bytes on {ver}"
+                    );
+                } else {
+                    assert_eq!(with_nb[0].1, without_nb[0].1, "1.8.9 chunk bytes unchanged");
+                }
+            }
+        }
     }
 }

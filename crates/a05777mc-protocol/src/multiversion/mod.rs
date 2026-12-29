@@ -14,9 +14,12 @@ pub mod version;
 
 pub use blocks::{modern_block_name, reverse_block_state, translate_block_state};
 pub use chunk_translator::{
+    block_needs_neighbor_state_1_13, block_state_needs_neighbor_state_1_13,
     encode_empty_void_chunk_packet, encode_update_light, encode_update_light_for_dimension,
-    encode_update_light_with_sky_light, translate_chunk_data, translate_chunk_data_for_dimension,
-    translate_chunk_data_with_block_entities, translate_chunk_data_with_sky_light,
+    encode_update_light_with_sky_light, is_connector_cube_1_13,
+    translate_block_state_with_neighbors, translate_chunk_data,
+    translate_chunk_data_for_dimension, translate_chunk_data_with_block_entities,
+    translate_chunk_data_with_neighbors, translate_chunk_data_with_sky_light,
     BOTTOM_EMPTY_SECTIONS, MODERN_SECTION_COUNT, TOP_EMPTY_SECTIONS,
 };
 pub use config_phase::{
@@ -53,6 +56,7 @@ pub use session_crypto::{
     SERVERBOUND_OPTIONS_APPLIED_PACKET_ID, X25519_SPKI_LEN, X25519_SPKI_PREFIX,
 };
 pub use translator::{
+    encode_block_change_with_neighbors, encode_multi_block_change_with_neighbors,
     encode_play_clientbound_raw_stateless, is_stateless_play_clientbound,
     preframe_stateless_broadcast, preframe_stateless_broadcast_batch,
     preframe_stateless_packets_into, read_lp_vec3, read_versioned_position,

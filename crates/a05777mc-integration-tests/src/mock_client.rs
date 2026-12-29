@@ -3,7 +3,7 @@
 use crate::multiversion_codec::{
     decode_login_clientbound, decode_play_clientbound, encode_chunk_batch_received,
     encode_confirm_teleportation, encode_login_start, encode_ping_request,
-    encode_play_serverbound, encode_use_item, DecodedClientbound, DecodedLoginPacket,
+    encode_play_serverbound, encode_use_item_with_look, DecodedClientbound, DecodedLoginPacket,
 };
 use anyhow::{bail, Context};
 use a05777mc_protocol::multiversion::{
@@ -1069,8 +1069,21 @@ impl MockMcClient {
 
     /// Sends a right-click air `UseItem` (on `1.9+`) or `PlayerBlockPlacement(-1, -1, -1)` (on `1.8.9`).
     pub async fn send_use_item(&mut self, held_item: Slot) -> anyhow::Result<()> {
+        self.send_use_item_with_look(held_item, 0.0, 0.0).await
+    }
+
+    /// Sends a right-click air `UseItem` carrying explicit `1.21+` (`>= 767`) `(yaw, pitch)` look
+    /// angles (or `PlayerBlockPlacement(-1, -1, -1)` on `1.8.9`).
+    pub async fn send_use_item_with_look(
+        &mut self,
+        held_item: Slot,
+        yaw: f32,
+        pitch: f32,
+    ) -> anyhow::Result<()> {
         self.action_seq += 1;
-        if let Some((id, payload)) = encode_use_item(self.version, 0, self.action_seq) {
+        if let Some((id, payload)) =
+            encode_use_item_with_look(self.version, 0, self.action_seq, yaw, pitch)
+        {
             self.stream.write_raw_packet(id, &payload).await?;
             Ok(())
         } else {
@@ -1263,6 +1276,7 @@ fn packet_summary(pkt: &PlayClientbound) -> &'static str {
         PlayClientbound::UpdateSign { .. } => "UpdateSign",
         PlayClientbound::MapChunkBulk { .. } => "MapChunkBulk",
         PlayClientbound::Explosion { .. } => "Explosion",
+        PlayClientbound::Effect { .. } => "Effect",
         PlayClientbound::SoundEffect { .. } => "SoundEffect",
         PlayClientbound::Particle { .. } => "Particle",
         PlayClientbound::ChangeGameState { .. } => "ChangeGameState",

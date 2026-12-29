@@ -1,0 +1,424 @@
+//! Classic & NoDebuff Duels plugin (`a05777mc-duels`) for a05777MC.
+//!
+//! Works as both a statically linked Rust crate (`rlib`) and a dynamically loaded
+//! `cdylib` (`.so`/`.dylib`/`.dll`) plugin via `declare_plugin!(DuelsPlugin)`.
+
+pub mod command;
+pub mod config;
+pub mod gui;
+pub mod i18n;
+pub mod kit;
+pub mod match_state;
+pub mod npc;
+pub mod npc_skins;
+pub mod pearl;
+pub mod pool;
+pub mod runtime;
+pub mod stats;
+
+pub use command::DuelCommand;
+pub use config::{
+    ArenaBoundsConfig, ArenaTemplateConfig, DuelsConfig, LobbyNpcConfig, SpawnPoint,
+    DEFAULT_CONFIG_EN_PATH, DEFAULT_CONFIG_PATH, DEFAULT_DATA_PATH,
+};
+pub use gui::{
+    selector_action_for_slot, SelectorAction, DUELS_SELECTOR_ROWS, DUELS_SELECTOR_WINDOW_ID,
+    SLOT_BOTTOM_CENTER, SLOT_CLASSIC_1V1, SLOT_CLASSIC_2V2, SLOT_NODEBUFF_1V1, SLOT_NODEBUFF_2V2,
+};
+pub use kit::{
+    build_classic_kit, build_nodebuff_kit, count_remaining_splash_heals, prepare_player_for_duel,
+    DuelMode, DuelTeam, QueueKey, TeamSize, BLOCK_FIRE, CLASSIC_FLINT_AND_STEEL_DAMAGE,
+    HOTBAR_START, MAIN_INV_START, POTION_FIRE_RESISTANCE, POTION_SPLASH_HEALING_II,
+    POTION_SWIFTNESS_II, SLOT_BOOTS, SLOT_CHESTPLATE, SLOT_HELMET, SLOT_LEGGINGS,
+};
+pub use match_state::{DuelMatch, MatchId, MatchParticipant, MatchPhase, PendingChallenge};
+pub use pearl::{ActiveDuelPearl, PearlImpact, OBJECT_TYPE_ENDER_PEARL, PEARL_LANDING_DAMAGE};
+pub use pool::{ArenaPool, PooledArenaInstance};
+pub use runtime::{DuelsRuntime, SpawnedDuelsNpc};
+pub use stats::{compute_elo_delta, DuelsStorage, EloDelta, LeaderboardRow, ModeStats, PlayerDuelStats};
+
+use a05777mc_bedwars_api::{BedwarsPlayerJoinArenaEvent, BedwarsReconnectEvent};
+use a05777mc_plugin::{
+    declare_plugin, BlockBreakEvent, BlockPlaceEvent, EventPriority, InventoryClickEvent,
+    InventoryCloseEvent, PlayerCommandPreprocessEvent, PlayerDamageEvent, PlayerDeathEvent,
+    PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent, PlayerItemConsumeEvent,
+    PlayerMoveEvent, PlayerQuitEvent, PlayerRespawnEvent, PlayerShootBowEvent,
+    PlayerWorldChangeEvent, Plugin, PluginContext, PluginMetadata, PLUGIN_API_VERSION,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tracing::{info, warn};
+
+/// Classic & NoDebuff 1v1/2v2 Duels plugin for a05777MC.
+pub struct DuelsPlugin {
+    runtime: Arc<DuelsRuntime>,
+    allow_data_dir_fallback: bool,
+    load_from_disk_on_enable: bool,
+}
+
+impl Default for DuelsPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DuelsPlugin {
+    /// Creates a [`DuelsPlugin`] targeting default paths (`config/duels.toml` and `data/duels.json`)
+    /// with dynamic `<data_dir>` fallback support for `cdylib` loading.
+    pub fn new() -> Self {
+        let storage = Arc::new(DuelsStorage::new(PathBuf::from(DEFAULT_DATA_PATH)));
+        Self {
+            runtime: Arc::new(DuelsRuntime::new(
+                DuelsConfig::default(),
+                Some(PathBuf::from(DEFAULT_CONFIG_PATH)),
+                storage,
+            )),
+            allow_data_dir_fallback: true,
+            load_from_disk_on_enable: true,
+        }
+    }
+
+    /// Creates a [`DuelsPlugin`] bound to explicit `config_path` and `data_path`.
+    pub fn with_paths(config_path: PathBuf, data_path: PathBuf) -> Self {
+        let cfg = DuelsConfig::load_or_default(&config_path, a05777mc_types::ServerLanguage::Zh)
+            .unwrap_or_default();
+        let storage = Arc::new(DuelsStorage::new(data_path));
+        Self {
+            runtime: Arc::new(DuelsRuntime::new(cfg, Some(config_path), storage)),
+            allow_data_dir_fallback: false,
+            load_from_disk_on_enable: true,
+        }
+    }
+
+    /// Creates a [`DuelsPlugin`] with an explicit in-memory [`DuelsConfig`] and `data_path`.
+    pub fn with_config(config: DuelsConfig, data_path: PathBuf) -> Self {
+        let storage = Arc::new(DuelsStorage::new(data_path));
+        Self {
+            runtime: Arc::new(DuelsRuntime::new(config, None, storage)),
+            allow_data_dir_fallback: false,
+            load_from_disk_on_enable: false,
+        }
+    }
+
+    /// Returns a handle to the live [`DuelsRuntime`].
+    pub fn runtime(&self) -> Arc<DuelsRuntime> {
+        Arc::clone(&self.runtime)
+    }
+}
+
+fn extract_command_label(command_line: &str) -> &str {
+    let trimmed = command_line.trim();
+    let stripped = trimmed.strip_prefix('/').unwrap_or(trimmed).trim_start();
+    stripped.split_whitespace().next().unwrap_or("")
+}
+
+impl Plugin for DuelsPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "a05777mc-duels".to_string(),
+            name: "a05777MC Duels".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            authors: vec!["a05777MC Contributors".to_string()],
+            description: "Classic & NoDebuff 1v1/2v2 Duels plugin with pooled arenas and Ender Pearl cooldowns".to_string(),
+            // Soft integrations with a05777mc-bedwars, a05777mc-lobby, a05777mc-auth, and
+            // a05777mc-skins resolve dynamically via ServiceRegistry/EventBus so standalone
+            // loading never fails when optional plugins are disabled.
+            dependencies: Vec::new(),
+            api_version: PLUGIN_API_VERSION,
+        }
+    }
+
+    fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
+
+        if self.load_from_disk_on_enable {
+            if self.allow_data_dir_fallback {
+                let data_dir_cfg = ctx.data_dir.join("duels.toml");
+                let data_dir_data = ctx.data_dir.join("duels.json");
+                if data_dir_cfg.is_file() {
+                    *self.runtime.config_path.write() = Some(data_dir_cfg.clone());
+                    self.runtime.storage.set_path(data_dir_data);
+                    match DuelsConfig::load_or_default(&data_dir_cfg, lang) {
+                        Ok(cfg) => *self.runtime.config.write() = cfg,
+                        Err(err) => warn!("Failed to load {:?}: {err}", data_dir_cfg),
+                    }
+                } else {
+                    let chosen_path = if lang.is_en() && Path::new(DEFAULT_CONFIG_EN_PATH).is_file()
+                    {
+                        PathBuf::from(DEFAULT_CONFIG_EN_PATH)
+                    } else {
+                        PathBuf::from(DEFAULT_CONFIG_PATH)
+                    };
+                    *self.runtime.config_path.write() = Some(chosen_path.clone());
+                    match DuelsConfig::load_or_default(&chosen_path, lang) {
+                        Ok(cfg) => *self.runtime.config.write() = cfg,
+                        Err(err) => warn!("Failed to load {:?}: {err}", chosen_path),
+                    }
+                }
+            } else if let Some(path) = self.runtime.config_path.read().clone() {
+                match DuelsConfig::load_or_default(&path, lang) {
+                    Ok(cfg) => *self.runtime.config.write() = cfg,
+                    Err(err) => warn!("Failed to load {:?}: {err}", path),
+                }
+            }
+        }
+
+        if let Err(err) = self.runtime.storage.load() {
+            warn!(
+                "Failed to load persisted duels stats from {:?}: {err}",
+                self.runtime.storage.path()
+            );
+        }
+
+        if !self.runtime.config.read().enabled {
+            info!("a05777mc-duels disabled via config");
+            return Ok(());
+        }
+
+        let prewarmed = self.runtime.prewarm_arenas(ctx.server.as_ref());
+        self.runtime.spawn_lobby_npc(ctx.server.as_ref());
+
+        // 1. Lobby NPC clicks
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            let services = Arc::clone(&ctx.services);
+            ctx.register_listener::<PlayerInteractEntityEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_npc_interact(server.as_ref(), &services, ev);
+            });
+        }
+
+        // 2. Duels Selector Chest GUI (`window_id == 60`)
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            let services = Arc::clone(&ctx.services);
+            ctx.register_listener::<InventoryClickEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_selector_click(server.as_ref(), &services, ev);
+            });
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            ctx.register_listener::<InventoryCloseEvent, _>(EventPriority::Monitor, move |ev| {
+                if ev.window_id == DUELS_SELECTOR_WINDOW_ID {
+                    rt.open_selectors.write().remove(&ev.uuid);
+                }
+            });
+        }
+
+        // 3. Block place & break rules (Classic fire vs arena protection)
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<BlockPlaceEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_block_place(server.as_ref(), ev);
+            });
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<BlockBreakEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_block_break(server.as_ref(), ev);
+            });
+        }
+
+        // 4. Right-click item handling (NoDebuff Ender Pearl cooldown/flight + Countdown/Ending guard)
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerInteractEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_interact(server.as_ref(), ev);
+            });
+        }
+
+        // 5. Combat protection & hit tracking
+        {
+            let rt = Arc::clone(&self.runtime);
+            ctx.register_listener::<PlayerDamageEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_damage(ev);
+            });
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            ctx.register_listener::<PlayerDamageEvent, _>(EventPriority::Monitor, move |ev| {
+                rt.on_player_damage_monitor(ev);
+            });
+        }
+
+        // 6. Countdown freeze & void elimination
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerMoveEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_move(server.as_ref(), ev);
+            });
+        }
+
+        // 7. Death & respawn routing
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerDeathEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_death(server.as_ref(), ev);
+            });
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerRespawnEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_respawn(server.as_ref(), ev);
+            });
+        }
+
+        // 8. Item drops, bow shots, and consumption guards
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerDropItemEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_drop_item(server.as_ref(), ev);
+            });
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            ctx.register_listener::<PlayerShootBowEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_shoot_bow(ev);
+            });
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            ctx.register_listener::<PlayerItemConsumeEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_item_consume(ev);
+            });
+        }
+
+        // 9. Quit & unexpected world change cleanup/forfeit
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerQuitEvent, _>(EventPriority::Normal, move |ev| {
+                rt.on_player_quit(server.as_ref(), ev.uuid);
+            });
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerWorldChangeEvent, _>(EventPriority::Low, move |ev| {
+                rt.on_player_world_change(server.as_ref(), ev.uuid, &ev.from_world, &ev.to_world);
+            });
+        }
+
+        // 10. Auth mutual exclusion: block `/logout` & `/unregister` during any duel phase
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerCommandPreprocessEvent, _>(
+                EventPriority::High,
+                move |ev| {
+                    if ev.cancelled {
+                        return;
+                    }
+                    if rt.is_in_any_duel(ev.uuid) {
+                        let label = extract_command_label(&ev.command_line);
+                        if label.eq_ignore_ascii_case("logout")
+                            || label.eq_ignore_ascii_case("unregister")
+                        {
+                            ev.cancelled = true;
+                            let _ = server
+                                .send_message(ev.uuid, i18n::err_logout_blocked(server.language()));
+                        }
+                    }
+                },
+            );
+        }
+
+        // 11. BedWars mutual exclusion: cancel join/reconnect if in active duel; auto-dequeue if queued
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<BedwarsPlayerJoinArenaEvent, _>(
+                EventPriority::High,
+                move |ev| {
+                    if ev.cancelled {
+                        return;
+                    }
+                    if rt.is_in_active_or_countdown_duel(ev.player_uuid) {
+                        ev.cancelled = true;
+                        let _ = server.send_message(
+                            ev.player_uuid,
+                            i18n::err_bedwars_blocked_in_duel(server.language()),
+                        );
+                    } else if rt.dequeue_player(ev.player_uuid).is_some() {
+                        let _ = server.send_message(
+                            ev.player_uuid,
+                            i18n::info_dequeued_for_bedwars(server.language()),
+                        );
+                        rt.refresh_npc_hologram(server.as_ref());
+                    } else if rt.is_spectating(ev.player_uuid) {
+                        rt.stop_spectating(server.as_ref(), ev.player_uuid, false);
+                    }
+                },
+            );
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<BedwarsReconnectEvent, _>(EventPriority::High, move |ev| {
+                if ev.cancelled {
+                    return;
+                }
+                if rt.is_in_active_or_countdown_duel(ev.player_uuid) {
+                    ev.cancelled = true;
+                    let _ = server.send_message(
+                        ev.player_uuid,
+                        i18n::err_bedwars_blocked_in_duel(server.language()),
+                    );
+                } else if rt.dequeue_player(ev.player_uuid).is_some() {
+                    let _ = server.send_message(
+                        ev.player_uuid,
+                        i18n::info_dequeued_for_bedwars(server.language()),
+                    );
+                    rt.refresh_npc_hologram(server.as_ref());
+                } else if rt.is_spectating(ev.player_uuid) {
+                    rt.stop_spectating(server.as_ref(), ev.player_uuid, false);
+                }
+            });
+        }
+
+        // 12. Schedulers: 20 Hz match tick + 5-tick NPC head tracking
+        {
+            let rt = Arc::clone(&self.runtime);
+            ctx.schedule_timer(1, 1, move |server| {
+                rt.tick(server);
+            });
+        }
+        {
+            let rt = Arc::clone(&self.runtime);
+            ctx.schedule_timer(5, 5, move |server| {
+                rt.update_npc_look(server);
+            });
+        }
+
+        // 13. `/duel` command
+        ctx.register_command(Arc::new(DuelCommand {
+            runtime: Arc::clone(&self.runtime),
+        }));
+
+        info!(
+            arenas = self.runtime.config.read().arenas.len(),
+            prewarmed,
+            "a05777mc-duels enabled"
+        );
+        Ok(())
+    }
+
+    fn on_disable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
+        self.runtime.shutdown_all(ctx.server.as_ref());
+        if let Err(err) = self.runtime.storage.save() {
+            warn!("Failed to save duels stats during disable: {err}");
+        }
+        info!("a05777mc-duels disabled");
+        Ok(())
+    }
+}
+
+declare_plugin!(DuelsPlugin);

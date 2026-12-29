@@ -18,6 +18,7 @@ members = [
     "crates/a05777mc-owner-announcer",
     "crates/a05777mc-skins",
     "crates/a05777mc-auth",
+    "crates/a05777mc-duels",
 ]
 
 [workspace.package]
@@ -77,3 +78,4 @@ a05777mc-killtitle = { path = "crates/a05777mc-killtitle" }
 a05777mc-owner-announcer = { path = "crates/a05777mc-owner-announcer" }
 a05777mc-skins = { path = "crates/a05777mc-skins" }
 a05777mc-auth = { path = "crates/a05777mc-auth" }
+a05777mc-duels = { path = "crates/a05777mc-duels" }

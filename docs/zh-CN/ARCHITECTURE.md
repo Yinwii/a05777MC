@@ -8,13 +8,13 @@ a05777MC（工作区 Cargo Crate 统一采用 `a05777mc-*` 命名）基于 Rust 
 
 ## 1. 工作区分层与依赖关系
 
-工作区共包含 17 个 Crate，逐一职责清单见 [README.zh-CN.md](../../README.zh-CN.md#工作区架构17-个-crate)。按依赖方向从底向上分为四层。
+工作区共包含 18 个 Crate，逐一职责清单见 [README.zh-CN.md](../../README.zh-CN.md#工作区架构18-个-crate)。按依赖方向从底向上分为四层。
 
 **基础与协议世界层**由 `a05777mc-types`、`a05777mc-nbt`、`a05777mc-protocol` 和 `a05777mc-world` 组成。前两个提供基础值类型、配置结构体与二进制 NBT；`a05777mc-protocol` 负责 Protocol 47 线协议、跨版本 `VersionTranslator` 及 BungeeCord 协议；`a05777mc-world` 承担 1.8.9 区块序列化、光照、多世界隔离、Anvil `.mca` 读写与地图导入。
 
 **服务端核心与内置反作弊**包含 `a05777mc-anticheat` 与 `a05777mc-server`。`a05777mc-anticheat` 直接查询 `a05777mc-world` 方块数据做基础检测；`a05777mc-server` 组合异步网络、20 TPS 主循环、`MojangSessionVerifier`、反作弊桥接、虚拟实体注册表以及 CLI 入口。
 
-**插件 SDK 与官方插件层**以 `a05777mc-plugin` 和 `a05777mc-bedwars-api` 为契约核心，前者定义跨 `cdylib` 的 `Plugin`、`EventBus`、`ServiceRegistry`、`AuthApi` 和 `ServerHandle`，后者抽离起床战争对外接口以避免扩展依赖引擎本体。8 个官方双模式插件支持静态注册兜底（其中 7 个默认启用、示例插件按需开启），也能编成动态库外部加载。
+**插件 SDK 与官方插件层**以 `a05777mc-plugin` 和 `a05777mc-bedwars-api` 为契约核心，前者定义跨 `cdylib` 的 `Plugin`、`EventBus`、`ServiceRegistry`、`AuthApi` 和 `ServerHandle`，后者抽离起床战争对外接口以避免扩展依赖引擎本体。9 个官方双模式插件支持静态注册兜底（其中 8 个默认启用、示例插件按需开启），也能编成动态库外部加载。
 
 **端到端测试层**为 `a05777mc-integration-tests`，通过多版本 `MockMcClient` 对真实本地 TCP 端口运行协议、反作弊、玩法、登录验证、双语与动态库回归。
 
@@ -29,6 +29,7 @@ flowchart TD
     example["a05777mc-example-plugin"]
     bwapi["a05777mc-bedwars-api"]
     bedwars["a05777mc-bedwars"]
+    duels["a05777mc-duels"]
     lobby["a05777mc-lobby"]
     bwaddons["a05777mc-bwaddons"]
     killtitle["a05777mc-killtitle"]
@@ -53,6 +54,9 @@ flowchart TD
     bedwars --> types
     bedwars --> plugin
     bedwars --> bwapi
+    duels --> types
+    duels --> plugin
+    duels --> bwapi
     lobby --> types
     lobby --> plugin
     lobby --> bwapi
@@ -78,6 +82,7 @@ flowchart TD
     server --> anticheat
     server --> example
     server --> bedwars
+    server --> duels
     server --> lobby
     server --> bwaddons
     server --> killtitle
@@ -94,6 +99,7 @@ flowchart TD
     tests -. "dev-dependencies" .-> example
     tests -. "dev-dependencies" .-> bwapi
     tests -. "dev-dependencies" .-> bedwars
+    tests -. "dev-dependencies" .-> duels
     tests -. "dev-dependencies" .-> lobby
     tests -. "dev-dependencies" .-> bwaddons
     tests -. "dev-dependencies" .-> killtitle

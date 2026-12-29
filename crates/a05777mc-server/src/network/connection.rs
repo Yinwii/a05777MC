@@ -352,6 +352,7 @@ impl PlayerSessionGuard {
             self.server.set_player_open_container(&self.player, None);
             *self.player.gui_window_slots.lock() = None;
             self.server.detach_all_links(uuid);
+            self.server.despawn_player_fishing_bobber(uuid);
 
             // Evict empty personal ender chest entries on disconnect and cap offline entries to
             // prevent unbounded memory growth across long-lived server sessions.
@@ -1557,6 +1558,36 @@ pub(crate) fn maybe_spoof_enemy_metadata_packet(
     }
 }
 
+/// Encodes an outbound `PlayClientbound` packet for `player`, resolving cross-chunk and
+/// world-neighbor `1.13+` (`>= 393`) block states against the player's current [`World`] for
+/// `BlockChange`, `MultiBlockChange`, `ChunkData`, `ChunkDataWithBlockEntities`, and
+/// `MapChunkBulk` without holding any player/world write locks.
+fn encode_play_for_player(
+    server: &ServerInner,
+    player: &ConnectedPlayer,
+    translator: &mut VersionTranslator,
+    pkt: &PlayClientbound,
+) -> Result<Vec<(i32, Vec<u8>)>, a05777mc_protocol::ProtocolError> {
+    if translator.version.uses_flattened_blocks()
+        && matches!(
+            pkt,
+            PlayClientbound::BlockChange { .. }
+                | PlayClientbound::MultiBlockChange { .. }
+                | PlayClientbound::ChunkData { .. }
+                | PlayClientbound::ChunkDataWithBlockEntities { .. }
+                | PlayClientbound::MapChunkBulk { .. }
+        )
+    {
+        let world_name = player.world.read().clone();
+        if let Some(world) = server.worlds.get_world(&world_name) {
+            return translator.encode_play_clientbound_with_neighbors(pkt, |pos| {
+                world.get_block_if_loaded(pos)
+            });
+        }
+    }
+    translator.encode_play_clientbound(pkt)
+}
+
 async fn buffer_play_cancellable(
     server: &ServerInner,
     stream: &mut MinecraftStream<TcpStream>,
@@ -1611,6 +1642,7 @@ async fn buffer_play_cancellable(
                 *pkt,
                 PlayClientbound::EntityEquipment { .. }
                     | PlayClientbound::EntityMetadata { .. }
+                    | PlayClientbound::Effect { .. }
                     | PlayClientbound::SoundEffect { .. }
                     | PlayClientbound::Particle { .. }
                     | PlayClientbound::ChatMessage { .. }
@@ -1620,7 +1652,7 @@ async fn buffer_play_cancellable(
                 PlayClientbound::PlayerPositionAndLook { x, y, z, .. } => Some((*x, *y, *z)),
                 _ => None,
             };
-            let encoded = translator.encode_play_clientbound(&pkt);
+            let encoded = encode_play_for_player(server, player, translator, &pkt);
             if let Some((tx, ty, tz)) = teleport_dest {
                 // `translator.encode_play_clientbound` has now pushed the teleport ID into
                 // `translator.pending_teleports`, so hand off tracking from `pending_outbound_teleports`.
@@ -3671,7 +3703,7 @@ async fn handle_login_and_play(
 
 /// Builds a non-empty Protocol 47 [`EntityMetadata`] snapshot for a player entity.
 pub fn build_player_metadata(state: &PlayerState, invisible: bool) -> EntityMetadata {
-    build_player_metadata_full(state, invisible, false, 0, 0.0)
+    build_player_metadata_full_with_fire(state, invisible, false, false, 0, 0.0)
 }
 
 /// Builds a full Protocol 47 [`EntityMetadata`] snapshot for a player entity, including
@@ -3684,7 +3716,25 @@ pub fn build_player_metadata_full(
     potion_color: i32,
     absorption: f32,
 ) -> EntityMetadata {
+    build_player_metadata_full_with_fire(state, invisible, using_item, false, potion_color, absorption)
+}
+
+/// Builds a full Protocol 47 [`EntityMetadata`] snapshot for a player entity, including
+/// `ON_FIRE` (`0x01`), `CROUCHED` (`0x02`), `SPRINTING` (`0x08`), `EATING_DRINKING_BLOCKING`
+/// (`0x10`), `INVISIBLE` (`0x20`), blended potion swirl color (index `7`), and absorption hearts
+/// (index `17`).
+pub fn build_player_metadata_full_with_fire(
+    state: &PlayerState,
+    invisible: bool,
+    using_item: bool,
+    on_fire: bool,
+    potion_color: i32,
+    absorption: f32,
+) -> EntityMetadata {
     let mut flags = 0u8;
+    if on_fire {
+        flags |= entity_flags::ON_FIRE;
+    }
     if state.sneaking {
         flags |= entity_flags::CROUCHED;
     }

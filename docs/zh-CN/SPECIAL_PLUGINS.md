@@ -2,13 +2,14 @@
 
 [English](../SPECIAL_PLUGINS.md) | **简体中文**
 
-除了主大厅 `a05777mc-lobby` 和起床战争核心 `a05777mc-bedwars`，工作区还内置了 5 个独立的玩法与运营插件。它们默认由 `a05777mc-server` 静态注册兜底，同时支持编译为 `.so`/`.dylib`/`.dll` 放入 `plugins/` 覆盖运行：
+除了主大厅 `a05777mc-lobby` 和起床战争核心 `a05777mc-bedwars`，工作区还内置了 6 个独立的玩法与运营插件。它们默认由 `a05777mc-server` 静态注册兜底，同时支持编译为 `.so`/`.dylib`/`.dll` 放入 `plugins/` 覆盖运行：
 
 1. [`a05777mc-bwaddons`](../../crates/a05777mc-bwaddons/src/lib.rs) — 起床战争玩法扩展：快速存箱与极速起床。
 2. [`a05777mc-killtitle`](../../crates/a05777mc-killtitle/src/lib.rs) — 持久化累计击杀称号、聊天前缀与 Tablist 排序。
 3. [`a05777mc-owner-announcer`](../../crates/a05777mc-owner-announcer/src/lib.rs) — 服主与特邀玩家进服全服横幅。
 4. [`a05777mc-skins`](../../crates/a05777mc-skins/src/lib.rs) — 离线正版皮肤修复与实时 `/skin` 换肤。
 5. [`a05777mc-auth`](../../crates/a05777mc-auth/src/lib.rs) — AuthMe 风格离线账号注册、PBKDF2-HMAC-SHA256 密码登录、同 IP 会话恢复与未登录锁定。
+6. [`a05777mc-duels`](../../crates/a05777mc-duels/src/lib.rs) — Classic & NoDebuff `1v1`/`2v2` 决斗，提供 `/duel` 菜单、排队、玩家约战、观战、大厅 NPC、战绩排行榜与 3 张 `48×48` 平面竞技场。
 
 > 熟悉传统 Java 版 `bwaddons` 的服主可能会问 QQ 群播报去哪了。移植时我们刻意砍掉了 QQ 机器人通知，只保留与局内玩法直接相关的快速存箱和极速起床——游戏主进程没必要耦合外部 IM 协议和容易阻塞的第三方回调，群通知交给外部日志采集或独立小工具更稳妥。
 
@@ -144,16 +145,24 @@ a05777 = [
 | `/unregister <当前密码>` | — | 无 | 校验当前密码后注销自身账号。 |
 | `/auth <register\|changepassword\|unregister\|forcelogin\|info\|reload>` | — | `a05777mc.auth.admin` | 管理员维护账号、强制在线玩家登录、查询注册/会话状态或热重载 `config/auth.toml`。 |
 
-## 6. CLI 控制与动态库部署
+## 6. Classic & NoDebuff 决斗（`a05777mc-duels`）
 
-这 5 个插件的禁用开关与路径覆盖参数（`--no-bwaddons`、`--bwaddons-config`、`--no-killtitle`、`--killtitle-data`、`--no-owner-announcer`、`--owner-announcer-config`、`--no-skins`、`--skins-config`、`--skins-data`、`--no-auth`、`--auth-config`、`--auth-data`）统一收录在 [CONFIGURATION.md](./CONFIGURATION.md#3-cli-启动参数完整列表)。若 `plugins/` 目录下已放入同 ID 的 `.so`/`.dylib`/`.dll`，服务端会自动跳过对应内置兜底实例。
+实现见 [crates/a05777mc-duels/src/lib.rs](../../crates/a05777mc-duels/src/lib.rs)，中文默认读取 [config/duels.toml](../../config/duels.toml)（英文模式自动选用 [config/duels.en.toml](../../config/duels.en.toml)），胜场、连胜与排行榜数据保存在 `data/duels.json`。
 
-单独将这 5 个插件编译为外部动态库放入 `plugins/`：
+- **模式与竞技场**：支持 `Classic`（铁套、铁剑、弓箭、钓鱼竿与打火石）与 `NoDebuff`（钻石套/剑、喷溅治疗 II、饮用迅捷 II 与抗火药水并返还空玻璃瓶、熟牛排及 16 秒冷却末影珍珠与饥饿消耗）的 `1v1` / `2v2` 对决，内置 3 张程序生成的 `48×48` 平面竞技场（`colosseum`、`courtyard`、`temple`），按池化并发实例运行并在闲置后自动回收。
+- **大厅 NPC 与状态隔离**：在 `bw_lobby` 生成可点击的决斗大厅 NPC，并与 `AuthApi` 及 `BedwarsApi` 联动隔离未登录玩家和起床战争局内玩家。
+- **`/duel` 指令**（别名 `/duels`、`/1v1`）：不带参数直接打开模式选择菜单，也支持 `queue <classic|nodebuff> [1v1|2v2]`、`leave`、`<玩家名> [classic|nodebuff]`、`accept [玩家]`、`decline [玩家]`、`spectate <玩家>`、`stats [玩家]`、`top [classic|nodebuff]` 与 `help`。
+
+## 7. CLI 控制与动态库部署
+
+这 6 个插件的禁用开关与路径覆盖参数（`--no-bwaddons`、`--bwaddons-config`、`--no-killtitle`、`--killtitle-data`、`--no-owner-announcer`、`--owner-announcer-config`、`--no-skins`、`--skins-config`、`--skins-data`、`--no-auth`、`--auth-config`、`--auth-data`、`--no-duels`、`--duels-config`、`--duels-data`）统一收录在 [CONFIGURATION.md](./CONFIGURATION.md#3-cli-启动参数完整列表)。若 `plugins/` 目录下已放入同 ID 的 `.so`/`.dylib`/`.dll`，服务端会自动跳过对应内置兜底实例。
+
+单独将这 6 个插件编译为外部动态库放入 `plugins/`：
 
 ```bash
-cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
+cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth -p a05777mc-duels
 mkdir -p plugins
-cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth}.so plugins/
+cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth,duels}.so plugins/
 ```
 
 外部动态库默认沿用上述相对配置和数据路径，且必须与宿主机使用相同的 `rustc` 版本、构建配置与 SDK 编译，ABI 要求见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。

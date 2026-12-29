@@ -2,13 +2,13 @@
 
 **English** | [简体中文](zh-CN/TESTING.md)
 
-Dynamic-loading tests in the 8 plugin crates and `a05777mc-integration-tests` load compiled shared libraries directly from `target/debug/`. Build those 8 `cdylib` targets before running `cargo test --workspace`:
+Dynamic-loading tests in the 9 plugin crates and `a05777mc-integration-tests` load compiled shared libraries directly from `target/debug/`. Build those 9 `cdylib` targets before running `cargo test --workspace`:
 
 ```bash
-# 1. Build debug shared libraries for all 8 plugins
-cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
+# 1. Build debug shared libraries for all 9 plugins
+cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-duels -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 
-# 2. Run unit, asset-integrity, and real-TCP integration tests across all 17 crates
+# 2. Run unit, asset-integrity, and real-TCP integration tests across all 18 crates
 cargo test --workspace
 
 # 3. Strict Clippy pass (zero warnings)
@@ -47,8 +47,12 @@ cargo test -p a05777mc-integration-tests --test hypixel_maps_e2e
 cargo build --lib -p a05777mc-bedwars -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer
 cargo test -p a05777mc-integration-tests --test special_plugins_e2e
 
+# Duels real-TCP E2E (Classic & NoDebuff, 1v1/2v2, challenges, spectate, isolation, cdylib)
+cargo build --lib -p a05777mc-duels
+cargo test -p a05777mc-integration-tests --test duels_e2e
+
 # All real-TCP integration tests
-cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
+cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-duels -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 cargo test -p a05777mc-integration-tests
 ```
 
@@ -65,6 +69,7 @@ cargo test -p a05777mc-integration-tests
 | `a05777mc-example-plugin` | Static and `.so` loading, directory discovery, `/hub` override protection, `/bcinfo` permission checks, bedrock protection. |
 | `a05777mc-bedwars-api` | Team/mode enums (including `4v4`), prestige/level math, config round-trips, all 17 BedWars events. |
 | `a05777mc-bedwars` | Parsing all 139 arena configs, lazy world loads, shop/upgrades/traps/tactical items, addon hooks, container resets, reconnect grace, deadlock-free callbacks, and block rollback. |
+| `a05777mc-duels` | `config/duels.toml` & `config/duels.en.toml`, Classic & NoDebuff kits, `1v1`/`2v2` queues, challenges, spectating, lobby NPC, pooled arenas (`colosseum`/`courtyard`/`temple`), stats/leaderboards, Auth & BedWars isolation, `.so` loading. |
 | `a05777mc-lobby` | Loading [config/lobby.toml](../config/lobby.toml), fallback without `BedwarsApi`, atomic `/setlobby`, visibility toggle debounce, NPC cooldowns, `.so` loading. |
 | `a05777mc-bwaddons` | [config/bwaddons.toml](../config/bwaddons.toml), Quick Deposit (chests, ender chests, full-container remainder), Rush 3-layer bed wrap / Tier-4 forge / Fast Bridge cancellation, `.so` loading. |
 | `a05777mc-killtitle` | 4-tier thresholds, rank-up broadcasts, BedWars vs. vanilla kill deduplication, Tablist sorting and post-match resync, duplicate chat-prefix guard, background JSON writer, `.so` loading. |
@@ -91,7 +96,7 @@ cargo test -p a05777mc-integration-tests
    cp server.toml.example server.toml
    cargo run -p a05777mc-server -- --config server.toml
    ```
-   Running from the repo root auto-enables all 7 default built-in plugins (plus opt-in `a05777mc-example-plugin`) and spawns players in `bw_lobby`. Use `--no-*` flags (see [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags)) to turn off individual plugins.
+   Running from the repo root auto-enables all 8 default built-in plugins (plus opt-in `a05777mc-example-plugin`) and spawns players in `bw_lobby`. Use `--no-*` flags (see [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags)) to turn off individual plugins.
 2. Connect to `127.0.0.1:25565` from any Java client (`1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, up to `26.4.1`).
 3. Quick manual checks:
    - In offline mode, verify `a05777mc-auth` locks movement/chat until `/register <pass> <pass>`, then reconnect from localhost to test same-IP session resume (or pass `--no-auth` to skip).
@@ -101,7 +106,7 @@ cargo test -p a05777mc-integration-tests
    - Run `/bw list`, join an arena (`/bw join rush` or `/bw join airshow`), and start immediately with `/bw forcestart`.
    - Run `op <player>` in the server console and test `/ac status`, `/ac alerts`, and `/ac violations <player>`.
 
-To test loading all 8 plugins strictly as release `cdylib` files from `plugins/`, follow [README.md](../README.md#2-building-and-loading-all-8-dynamic-plugins).
+To test loading all 9 plugins strictly as release `cdylib` files from `plugins/`, follow [README.md](../README.md#2-building-and-loading-all-9-dynamic-plugins).
 
 ### 3.2 Manual BungeeCord / Waterfall / Velocity Test
 

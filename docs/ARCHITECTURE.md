@@ -2,9 +2,9 @@
 
 **English** | [简体中文](zh-CN/ARCHITECTURE.md)
 
-a05777MC is split into 17 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4.1+` clients at the socket edge.
+a05777MC is split into 18 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4.1+` clients at the socket edge.
 
-## 1. Workspace Structure (17 Crates)
+## 1. Workspace Structure (18 Crates)
 
 ### 1.1 Crate Responsibilities
 
@@ -20,6 +20,7 @@ a05777MC is split into 17 Cargo crates (`a05777mc-*`) built on Rust and Tokio. A
 | `a05777mc-example-plugin` | [Cargo.toml](../crates/a05777mc-example-plugin/Cargo.toml) | Dual `rlib` + `cdylib` example plugin demonstrating events, commands, timers, and `BungeeApi`. |
 | `a05777mc-bedwars-api` | [Cargo.toml](../crates/a05777mc-bedwars-api/Cargo.toml) | Contract crate defining `BedwarsApi`, 17 `Bedwars*Event` structs, 10 extension hooks, and stats/config models. |
 | `a05777mc-bedwars` | [Cargo.toml](../crates/a05777mc-bedwars/Cargo.toml) | Multi-arena BedWars engine (`rlib` + `cdylib`): lazy arena loading, idle tick-skipping, shop, upgrades, traps, tactical items, rollback, and stats. |
+| `a05777mc-duels` | [Cargo.toml](../crates/a05777mc-duels/Cargo.toml) | Classic & NoDebuff `1v1`/`2v2` Duels (`rlib` + `cdylib`): `/duel` selector menu, queues, challenges, spectating, lobby NPC, stats/leaderboards, and 3 flat `48×48` arenas. |
 | `a05777mc-lobby` | [Cargo.toml](../crates/a05777mc-lobby/Cargo.toml) | Hub lobby plugin (`rlib` + `cdylib`): 7 NPCs, live holograms, head tracking, protection, mode selector GUI, and scoreboard. |
 | `a05777mc-bwaddons` | [Cargo.toml](../crates/a05777mc-bwaddons/Cargo.toml) | BedWars gameplay extensions (`rlib` + `cdylib`): Quick Deposit and Rush Mode. |
 | `a05777mc-killtitle` | [Cargo.toml](../crates/a05777mc-killtitle/Cargo.toml) | Persistent 4-tier kill titles (`rlib` + `cdylib`), chat prefixes, Tablist sorting, and `data/kill_titles.json` storage. |
@@ -41,6 +42,7 @@ flowchart TD
     example["a05777mc-example-plugin"]
     bwapi["a05777mc-bedwars-api"]
     bedwars["a05777mc-bedwars"]
+    duels["a05777mc-duels"]
     lobby["a05777mc-lobby"]
     bwaddons["a05777mc-bwaddons"]
     killtitle["a05777mc-killtitle"]
@@ -65,6 +67,9 @@ flowchart TD
     bedwars --> types
     bedwars --> plugin
     bedwars --> bwapi
+    duels --> types
+    duels --> plugin
+    duels --> bwapi
     lobby --> types
     lobby --> plugin
     lobby --> bwapi
@@ -90,6 +95,7 @@ flowchart TD
     server --> anticheat
     server --> example
     server --> bedwars
+    server --> duels
     server --> lobby
     server --> bwaddons
     server --> killtitle
@@ -106,6 +112,7 @@ flowchart TD
     tests -. "dev-dependencies" .-> example
     tests -. "dev-dependencies" .-> bwapi
     tests -. "dev-dependencies" .-> bedwars
+    tests -. "dev-dependencies" .-> duels
     tests -. "dev-dependencies" .-> lobby
     tests -. "dev-dependencies" .-> bwaddons
     tests -. "dev-dependencies" .-> killtitle

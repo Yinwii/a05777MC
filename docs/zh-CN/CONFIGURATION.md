@@ -240,9 +240,13 @@ participation_xp = 25
 | `pbkdf2_iterations` | `u32` | `120000` | 新密码 PBKDF2-HMAC-SHA256 哈希迭代次数（`10000..=1000000`）。 |
 | `max_stored_accounts` | `usize` | `100000` | `data/auth.json` 最多保存的账号数量（`100..=1000000`）。 |
 
+### 2.7 `config/duels.toml` 与 `config/duels.en.toml`（`a05777mc-duels`）
+
+对应 `DuelsConfig`（中文默认 [config/duels.toml](../../config/duels.toml)，`language = "en"` 且 `--duels-config` 保持默认值时自动切换为 [config/duels.en.toml](../../config/duels.en.toml)），胜场、连胜与排行榜数据保存在 `data/duels.json`。可配置对局时间（`countdown_secs`、`max_match_secs`、`ending_secs`）、模式参数（`classic_fire_duration_secs`、`pearl_cooldown_secs`、`challenge_timeout_secs`）、并发竞技场实例池（`warm_instances_per_map`、`max_instances_per_map`、`idle_reap_secs`）、`bw_lobby` 中的 `[lobby_npc]` 以及 `[[arenas]]` 竞技场模板（`colosseum`、`courtyard`、`temple`）。
+
 ## 3. CLI 启动参数完整列表
 
-以下 27 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
+以下 30 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -273,6 +277,9 @@ participation_xp = 25
 | `--no-auth` | `false` | 禁用内置兜底 `AuthPlugin`。 |
 | `--auth-config <PATH>` | `config/auth.toml` | 指定 `AuthPlugin` 配置文件路径。 |
 | `--auth-data <PATH>` | `data/auth.json` | 指定 `AuthPlugin` 账号数据 JSON 持久化路径。 |
+| `--no-duels` | `false` | 禁用内置兜底 `DuelsPlugin`。 |
+| `--duels-config <PATH>` | `config/duels.toml` | 指定 `DuelsPlugin` 配置文件路径；`language = "en"` 且保持默认值时自动切换为 `config/duels.en.toml`。 |
+| `--duels-data <PATH>` | `data/duels.json` | 指定 `DuelsPlugin` 战绩与排行榜 JSON 持久化路径。 |
 
 ## 4. 从原版 `server.properties` 迁移
 

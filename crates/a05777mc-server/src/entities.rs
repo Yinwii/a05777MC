@@ -334,6 +334,101 @@ impl ArrowEntry {
     }
 }
 
+/// Live server-simulated Fishing Bobber (`SpawnObject kind=90`, `data=owner_eid`) tracked at 20 Hz.
+#[derive(Clone, Debug)]
+pub struct ActiveFishingBobber {
+    pub entity_id: EntityId,
+    pub owner_uuid: Uuid,
+    pub owner_eid: EntityId,
+    pub world_name: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub ticks_lived: u32,
+    pub stuck_in_ground: bool,
+}
+
+impl ActiveFishingBobber {
+    /// Returns the bobber's current world [`Location`] with velocity-aligned yaw/pitch.
+    pub fn location(&self) -> Location {
+        let horiz = (self.vx * self.vx + self.vz * self.vz).sqrt();
+        let yaw = ((-self.vx).atan2(self.vz).to_degrees()) as f32;
+        let pitch = ((-self.vy).atan2(horiz).to_degrees()) as f32;
+        Location::new(self.x, self.y, self.z, yaw, pitch, self.stuck_in_ground)
+    }
+
+    /// Builds `SpawnObject(kind=FISHING_HOOK (90), data=owner_eid)` with exact `owner_eid` (no `+1`).
+    pub fn spawn_packets(&self) -> Vec<PlayClientbound> {
+        let loc = self.location();
+        let (fx, fy, fz) = loc.fixed_point_xyz();
+        let vx = velocity_to_proto(self.vx);
+        let vy = velocity_to_proto(self.vy);
+        let vz = velocity_to_proto(self.vz);
+        vec![PlayClientbound::SpawnObject {
+            entity_id: self.entity_id,
+            kind: a05777mc_protocol::packets::play::clientbound::object_type::FISHING_HOOK,
+            x: fx,
+            y: fy,
+            z: fz,
+            pitch: loc.pitch_byte(),
+            yaw: loc.yaw_byte(),
+            data: self.owner_eid.0,
+            velocity: Some((vx, vy, vz)),
+        }]
+    }
+}
+
+/// Live server-simulated thrown Splash Potion (`SpawnObject kind=73`, `data=potion_damage`) tracked at 20 Hz.
+#[derive(Clone, Debug)]
+pub struct ActiveSplashPotion {
+    pub entity_id: EntityId,
+    pub thrower_uuid: Uuid,
+    pub world_name: String,
+    pub potion_damage: i16,
+    pub custom_effects: Vec<(i8, i8, i32)>,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub ticks_lived: u32,
+}
+
+impl ActiveSplashPotion {
+    /// Returns the potion's current world [`Location`] with velocity-aligned yaw/pitch.
+    pub fn location(&self) -> Location {
+        let horiz = (self.vx * self.vx + self.vz * self.vz).sqrt();
+        let yaw = ((-self.vx).atan2(self.vz).to_degrees()) as f32;
+        let pitch = ((-self.vy).atan2(horiz).to_degrees()) as f32;
+        Location::new(self.x, self.y, self.z, yaw, pitch, false)
+    }
+
+    /// Builds `SpawnObject(kind=SPLASH_POTION (73), data=potion_damage)` which automatically
+    /// synthesizes modern `EntityMetadata` on `1.9–26.4.1+` via `VersionTranslator`.
+    pub fn spawn_packets(&self) -> Vec<PlayClientbound> {
+        let loc = self.location();
+        let (fx, fy, fz) = loc.fixed_point_xyz();
+        let vx = velocity_to_proto(self.vx);
+        let vy = velocity_to_proto(self.vy);
+        let vz = velocity_to_proto(self.vz);
+        vec![PlayClientbound::SpawnObject {
+            entity_id: self.entity_id,
+            kind: a05777mc_protocol::packets::play::clientbound::object_type::SPLASH_POTION,
+            x: fx,
+            y: fy,
+            z: fz,
+            pitch: loc.pitch_byte(),
+            yaw: loc.yaw_byte(),
+            data: i32::from(self.potion_damage as u16),
+            velocity: Some((vx, vy, vz)),
+        }]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

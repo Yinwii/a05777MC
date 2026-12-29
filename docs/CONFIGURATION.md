@@ -244,9 +244,13 @@ Settings in [config/auth.toml](../config/auth.toml) (`AuthConfig`, 21 fields); a
 | `pbkdf2_iterations` | `u32` | `120000` | PBKDF2-HMAC-SHA256 iteration count for new hashes (`10000..=1000000`). |
 | `max_stored_accounts` | `usize` | `100000` | Maximum accounts stored in `data/auth.json` (`100..=1000000`). |
 
+### 2.8 `config/duels.toml` & `config/duels.en.toml` (`a05777mc-duels`)
+
+Settings in [config/duels.toml](../config/duels.toml) (Chinese) and [config/duels.en.toml](../config/duels.en.toml) (auto-selected in `language = "en"` mode when `--duels-config` is left at default). Player wins, losses, streaks, and leaderboard records persist to `data/duels.json`. Configures match timings (`countdown_secs`, `max_match_secs`, `ending_secs`), mode timings (`classic_fire_duration_secs`, `pearl_cooldown_secs`, `challenge_timeout_secs`), pooled concurrent arena instances (`warm_instances_per_map`, `max_instances_per_map`, `idle_reap_secs`), the `[lobby_npc]` entry in `bw_lobby`, and the `[[arenas]]` templates (`colosseum`, `courtyard`, `temple`).
+
 ## 3. CLI Flags
 
-All 27 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
+All 30 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -268,6 +272,7 @@ All 27 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--no-owner-announcer` | `false` | Disable built-in fallback `OwnerAnnouncerPlugin`. |
 | `--no-skins` | `false` | Disable built-in fallback `SkinsPlugin`. |
 | `--no-auth` | `false` | Disable built-in fallback `AuthPlugin`. |
+| `--no-duels` | `false` | Disable built-in fallback `DuelsPlugin`. |
 | `--bedwars-config <PATH>` | `config/bedwars/bedwars.toml` | BedWars global config path (also locates `config/bedwars/`). |
 | `--bwaddons-config <PATH>` | `config/bwaddons.toml` | `BwAddonsPlugin` config path. |
 | `--lobby-config <PATH>` | `config/lobby.toml` | Hub lobby config path (auto-selects `config/lobby.en.toml` in `language = "en"` mode if left at default). |
@@ -277,6 +282,8 @@ All 27 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--skins-data <PATH>` | `data/skins_cache.json` | JSON cache and binding storage path for `SkinsPlugin`. |
 | `--auth-config <PATH>` | `config/auth.toml` | `AuthPlugin` config path. |
 | `--auth-data <PATH>` | `data/auth.json` | JSON account storage path for `AuthPlugin`. |
+| `--duels-config <PATH>` | `config/duels.toml` | `DuelsPlugin` config path (auto-selects `config/duels.en.toml` in `language = "en"` mode if left at default). |
+| `--duels-data <PATH>` | `data/duels.json` | JSON stats and leaderboard storage path for `DuelsPlugin`. |
 
 ## 4. Migrating from Vanilla `server.properties`
 

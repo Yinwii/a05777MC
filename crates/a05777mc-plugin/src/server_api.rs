@@ -472,10 +472,31 @@ pub trait ServerHandle: Send + Sync {
     /// Closes an open inventory window for `uuid`.
     fn close_window(&self, _uuid: Uuid, _window_id: u8) {}
 
+    /// Forces a player's active hotbar slot (`0..=8`) and syncs `HeldItemChange` to the client.
+    fn set_held_slot(&self, _uuid: Uuid, _slot: u8) {}
+
     // ---- Combat, Health, Effects, Audio/FX ----
 
     /// Sets the player's health (`0.0..=20.0`) and food level (`0..=20`).
     fn set_health(&self, _uuid: Uuid, _health: f32, _food: i32) {}
+
+    /// Sets a player's food saturation level directly (syncing `UpdateHealth` cleanly).
+    fn set_food_saturation(&self, _uuid: Uuid, _saturation: f32) {}
+
+    /// Enables or disables vanilla hunger exhaustion drain for `uuid` (default `false` so
+    /// no-food minigames like BedWars, Classic Duels, and Lobby never lose regen or sprint).
+    fn set_hunger_drain(&self, _uuid: Uuid, _enabled: bool) {}
+
+    /// Sets a player's remaining burn duration in server ticks (`0` extinguishes immediately).
+    fn set_fire_ticks(&self, _uuid: Uuid, _ticks: i32) {}
+
+    /// Returns a player's remaining burn duration in server ticks (`0` if not burning).
+    fn get_fire_ticks(&self, _uuid: Uuid) -> i32 {
+        0
+    }
+
+    /// Sends an experience bar update (`bar` in `0.0..=1.0`, `level`, `total_xp`) — e.g., for cooldown indicators.
+    fn set_experience(&self, _uuid: Uuid, _bar: f32, _level: i32, _total_xp: i32) {}
 
     /// Returns the player's current absorption hearts value (in health points, e.g. `4.0` = 2 hearts).
     fn get_player_absorption(&self, _uuid: Uuid) -> f32 {
@@ -572,6 +593,17 @@ pub trait ServerHandle: Send + Sync {
         _offset: (f32, f32, f32),
         _speed: f32,
         _count: i32,
+    ) {
+    }
+
+    /// Broadcasts a world / level effect (`0x28`, e.g., `2002` splash potion) to viewers in `world`.
+    fn send_world_effect(
+        &self,
+        _world: &str,
+        _effect_id: i32,
+        _pos: BlockPos,
+        _data: i32,
+        _disable_relative_volume: bool,
     ) {
     }
 
@@ -1105,6 +1137,25 @@ pub mod testing {
         pub signature: Option<String>,
     }
 
+    /// Recorded `send_world_effect` call on [`MockServerHandle`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RecordedWorldEffect {
+        pub world: String,
+        pub effect_id: i32,
+        pub pos: BlockPos,
+        pub data: i32,
+        pub disable_relative_volume: bool,
+    }
+
+    /// Recorded `set_experience` call on [`MockServerHandle`].
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct RecordedExperience {
+        pub uuid: Uuid,
+        pub bar: f32,
+        pub level: i32,
+        pub total_xp: i32,
+    }
+
     type PotionEffectMap = HashMap<Uuid, HashMap<i8, (i8, i32)>>;
     type SkinTextureMap = HashMap<Uuid, (String, Option<String>)>;
 
@@ -1174,6 +1225,13 @@ pub mod testing {
         despawned_arrow_worlds: Mutex<Vec<String>>,
         player_skins: RwLock<SkinTextureMap>,
         skin_changes: Mutex<Vec<RecordedSkinChange>>,
+        fire_ticks: RwLock<HashMap<Uuid, i32>>,
+        food_saturations: RwLock<HashMap<Uuid, f32>>,
+        hunger_drain: RwLock<HashMap<Uuid, bool>>,
+        player_experience: RwLock<HashMap<Uuid, (f32, i32, i32)>>,
+        world_effects: Mutex<Vec<RecordedWorldEffect>>,
+        experience_updates: Mutex<Vec<RecordedExperience>>,
+        held_slot_changes: Mutex<Vec<(Uuid, u8)>>,
     }
 
     impl Default for MockServerHandle {
@@ -1254,6 +1312,13 @@ pub mod testing {
                 despawned_arrow_worlds: Mutex::new(Vec::new()),
                 player_skins: RwLock::new(HashMap::new()),
                 skin_changes: Mutex::new(Vec::new()),
+                fire_ticks: RwLock::new(HashMap::new()),
+                food_saturations: RwLock::new(HashMap::new()),
+                hunger_drain: RwLock::new(HashMap::new()),
+                player_experience: RwLock::new(HashMap::new()),
+                world_effects: Mutex::new(Vec::new()),
+                experience_updates: Mutex::new(Vec::new()),
+                held_slot_changes: Mutex::new(Vec::new()),
             }
         }
 
@@ -1310,6 +1375,10 @@ pub mod testing {
             self.absorption.write().remove(&uuid);
             self.cursor_items.write().remove(&uuid);
             self.player_skins.write().remove(&uuid);
+            self.fire_ticks.write().remove(&uuid);
+            self.food_saturations.write().remove(&uuid);
+            self.hunger_drain.write().remove(&uuid);
+            self.player_experience.write().remove(&uuid);
             let mut players = self.players.write();
             let pos = players.iter().position(|p| p.uuid == uuid)?;
             Some(players.remove(pos))
@@ -1331,6 +1400,36 @@ pub mod testing {
         /// Returns all recorded `set_player_skin` / `clear_player_skin` changes.
         pub fn skin_changes(&self) -> Vec<RecordedSkinChange> {
             self.skin_changes.lock().clone()
+        }
+
+        /// Returns all recorded `send_world_effect` calls.
+        pub fn world_effects(&self) -> Vec<RecordedWorldEffect> {
+            self.world_effects.lock().clone()
+        }
+
+        /// Returns all recorded `set_experience` calls.
+        pub fn experience_updates(&self) -> Vec<RecordedExperience> {
+            self.experience_updates.lock().clone()
+        }
+
+        /// Returns the latest `(bar, level, total_xp)` experience state set for `uuid`, if any.
+        pub fn player_experience(&self, uuid: Uuid) -> Option<(f32, i32, i32)> {
+            self.player_experience.read().get(&uuid).copied()
+        }
+
+        /// Returns the latest food saturation level set for `uuid`, if any.
+        pub fn food_saturation(&self, uuid: Uuid) -> Option<f32> {
+            self.food_saturations.read().get(&uuid).copied()
+        }
+
+        /// Returns whether vanilla hunger exhaustion drain is enabled for `uuid`.
+        pub fn hunger_drain_enabled(&self, uuid: Uuid) -> bool {
+            self.hunger_drain.read().get(&uuid).copied().unwrap_or(false)
+        }
+
+        /// Returns all recorded `set_held_slot` calls `(uuid, slot)`.
+        pub fn held_slot_changes(&self) -> Vec<(Uuid, u8)> {
+            self.held_slot_changes.lock().clone()
         }
 
         /// Sets the player's absorption health value (for testing).
@@ -1689,6 +1788,9 @@ pub mod testing {
             self.anticheat_knockbacks.lock().clear();
             self.despawned_arrow_worlds.lock().clear();
             self.skin_changes.lock().clear();
+            self.world_effects.lock().clear();
+            self.experience_updates.lock().clear();
+            self.held_slot_changes.lock().clear();
         }
     }
 
@@ -2291,11 +2393,66 @@ pub mod testing {
             self.closed_windows.lock().push((uuid, window_id));
         }
 
+        fn set_held_slot(&self, uuid: Uuid, slot: u8) {
+            let clamped = slot.min(8);
+            if let Some(player) = self.players.write().iter_mut().find(|p| p.uuid == uuid) {
+                player.held_slot = clamped;
+            }
+            self.held_slot_changes.lock().push((uuid, clamped));
+        }
+
         fn set_health(&self, uuid: Uuid, health: f32, food: i32) {
             if let Some(player) = self.players.write().iter_mut().find(|p| p.uuid == uuid) {
                 player.health = health;
                 player.food = food;
             }
+        }
+
+        fn set_food_saturation(&self, uuid: Uuid, saturation: f32) {
+            let clamped = if saturation.is_finite() {
+                saturation.clamp(0.0, 20.0)
+            } else {
+                0.0
+            };
+            self.food_saturations.write().insert(uuid, clamped);
+        }
+
+        fn set_hunger_drain(&self, uuid: Uuid, enabled: bool) {
+            if enabled {
+                self.hunger_drain.write().insert(uuid, true);
+            } else {
+                self.hunger_drain.write().remove(&uuid);
+            }
+        }
+
+        fn set_fire_ticks(&self, uuid: Uuid, ticks: i32) {
+            let clamped = ticks.max(0);
+            if clamped == 0 {
+                self.fire_ticks.write().remove(&uuid);
+            } else {
+                self.fire_ticks.write().insert(uuid, clamped);
+            }
+        }
+
+        fn get_fire_ticks(&self, uuid: Uuid) -> i32 {
+            self.fire_ticks.read().get(&uuid).copied().unwrap_or(0)
+        }
+
+        fn set_experience(&self, uuid: Uuid, bar: f32, level: i32, total_xp: i32) {
+            let clamped_bar = if bar.is_finite() {
+                bar.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.player_experience
+                .write()
+                .insert(uuid, (clamped_bar, level, total_xp));
+            self.experience_updates.lock().push(RecordedExperience {
+                uuid,
+                bar: clamped_bar,
+                level,
+                total_xp,
+            });
         }
 
         fn get_player_absorption(&self, uuid: Uuid) -> f32 {
@@ -2470,6 +2627,23 @@ pub mod testing {
                 speed,
                 count,
             ));
+        }
+
+        fn send_world_effect(
+            &self,
+            world: &str,
+            effect_id: i32,
+            pos: BlockPos,
+            data: i32,
+            disable_relative_volume: bool,
+        ) {
+            self.world_effects.lock().push(RecordedWorldEffect {
+                world: world.to_string(),
+                effect_id,
+                pos,
+                data,
+                disable_relative_volume,
+            });
         }
 
         fn spawn_explosion(
@@ -3307,6 +3481,14 @@ mod tests {
         assert!(!handle.set_player_skin(pid, "val".to_string(), "sig".to_string()));
         assert!(!handle.clear_player_skin(pid));
         assert_eq!(handle.get_player_skin(pid), None);
+
+        // Duels combat / FX / hotbar / experience defaulted no-ops
+        handle.set_fire_ticks(pid, 100);
+        assert_eq!(handle.get_fire_ticks(pid), 0);
+        handle.send_world_effect("world", 2002, BlockPos::new(1, 64, 2), 16421, false);
+        handle.set_experience(pid, 0.5, 12, 120);
+        handle.set_food_saturation(pid, 5.0);
+        handle.set_held_slot(pid, 3);
     }
 
     #[test]
@@ -3365,5 +3547,93 @@ mod tests {
 
         mock.clear_recorded();
         assert!(mock.skin_changes().is_empty());
+    }
+
+    #[test]
+    fn mock_server_handle_fire_world_effect_xp_saturation_and_held_slot() {
+        let mock = MockServerHandle::new();
+        let srv: &dyn ServerHandle = &mock;
+        let alice = Uuid::new_v4();
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 25565));
+
+        mock.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            alice,
+            "Alice",
+            Location::default(),
+            addr,
+        ));
+
+        // Fire ticks
+        assert_eq!(srv.get_fire_ticks(alice), 0);
+        srv.set_fire_ticks(alice, 80);
+        assert_eq!(srv.get_fire_ticks(alice), 80);
+        srv.set_fire_ticks(alice, -5);
+        assert_eq!(srv.get_fire_ticks(alice), 0);
+        srv.set_fire_ticks(alice, 40);
+        srv.set_fire_ticks(alice, 0);
+        assert_eq!(srv.get_fire_ticks(alice), 0);
+
+        // World / level effect (0x28, e.g. 2002 splash potion)
+        let effect_pos = BlockPos::new(10, 65, -4);
+        srv.send_world_effect("duels_arena_1", 2002, effect_pos, 16421, false);
+        assert_eq!(
+            mock.world_effects(),
+            vec![RecordedWorldEffect {
+                world: "duels_arena_1".to_string(),
+                effect_id: 2002,
+                pos: effect_pos,
+                data: 16421,
+                disable_relative_volume: false,
+            }]
+        );
+
+        // Experience bar updates + clamping
+        assert_eq!(mock.player_experience(alice), None);
+        srv.set_experience(alice, 0.75, 15, 250);
+        assert_eq!(mock.player_experience(alice), Some((0.75, 15, 250)));
+        srv.set_experience(alice, 1.5, 16, 260);
+        assert_eq!(mock.player_experience(alice), Some((1.0, 16, 260)));
+        srv.set_experience(alice, f32::NAN, 0, 0);
+        assert_eq!(mock.player_experience(alice), Some((0.0, 0, 0)));
+        assert_eq!(mock.experience_updates().len(), 3);
+
+        // Food saturation + clamping
+        assert_eq!(mock.food_saturation(alice), None);
+        srv.set_food_saturation(alice, 12.5);
+        assert_eq!(mock.food_saturation(alice), Some(12.5));
+        srv.set_food_saturation(alice, 25.0);
+        assert_eq!(mock.food_saturation(alice), Some(20.0));
+        srv.set_food_saturation(alice, f32::NAN);
+        assert_eq!(mock.food_saturation(alice), Some(0.0));
+
+        // Hunger drain toggle
+        assert!(!mock.hunger_drain_enabled(alice));
+        srv.set_hunger_drain(alice, true);
+        assert!(mock.hunger_drain_enabled(alice));
+        srv.set_hunger_drain(alice, false);
+        assert!(!mock.hunger_drain_enabled(alice));
+
+        // Held hotbar slot + PlayerSnapshot sync + clamping
+        assert_eq!(srv.get_player(alice).unwrap().held_slot, 0);
+        srv.set_held_slot(alice, 4);
+        assert_eq!(srv.get_player(alice).unwrap().held_slot, 4);
+        srv.set_held_slot(alice, 99);
+        assert_eq!(srv.get_player(alice).unwrap().held_slot, 8);
+        assert_eq!(mock.held_slot_changes(), vec![(alice, 4), (alice, 8)]);
+
+        // clear_recorded clears historical logs while preserving live state
+        mock.clear_recorded();
+        assert!(mock.world_effects().is_empty());
+        assert!(mock.experience_updates().is_empty());
+        assert!(mock.held_slot_changes().is_empty());
+        assert_eq!(mock.food_saturation(alice), Some(0.0));
+
+        // remove_player clears per-player state
+        srv.set_fire_ticks(alice, 60);
+        assert!(mock.remove_player(alice).is_some());
+        assert_eq!(srv.get_fire_ticks(alice), 0);
+        assert_eq!(mock.food_saturation(alice), None);
+        assert_eq!(mock.player_experience(alice), None);
     }
 }

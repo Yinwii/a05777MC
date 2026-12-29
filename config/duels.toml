@@ -1,0 +1,160 @@
+# a05777MC 决斗插件配置（Classic & NoDebuff，支持 1v1 / 2v2）
+# 默认路径：config/duels.toml
+
+enabled = true
+lobby_world = "bw_lobby"
+
+# 对局周期参数（单位：秒）
+countdown_secs = 5
+max_match_secs = 600
+ending_secs = 4
+
+# 模式专属参数（单位：秒）
+classic_fire_duration_secs = 8
+pearl_cooldown_secs = 16
+challenge_timeout_secs = 60
+
+# 并发竞技场世界池参数
+warm_instances_per_map = 1
+max_instances_per_map = 8
+idle_reap_secs = 120
+
+# ELO 积分参数
+elo_k_factor = 32.0
+elo_initial = 1000
+elo_floor = 100
+
+scoreboard_footer = "§etest.rustmc.dev"
+
+[lobby_spawn]
+x = 0.5
+y = 65.0
+z = 0.5
+yaw = 180.0
+pitch = 0.0
+
+[lobby_npc]
+enabled = true
+world = "bw_lobby"
+id = "duels_npc"
+name = "§6§l决斗竞技场"
+x = 6.5
+y = 65.0
+z = -5.5
+yaw = 45.0
+pitch = 0.0
+skin_username = "IKEv2"
+look_at_players = true
+hologram_title = "§6§l决斗竞技场"
+hologram_subtitle = "§7Classic / NoDebuff"
+
+[[arenas]]
+slug = "colosseum"
+display_name = "角斗场"
+template_dir = "maps/duels/colosseum"
+void_y = 50.0
+
+[arenas.spawn_a]
+x = 0.5
+y = 65.0
+z = -16.5
+yaw = 0.0
+pitch = 0.0
+
+[arenas.spawn_b]
+x = 0.5
+y = 65.0
+z = 17.5
+yaw = 180.0
+pitch = 0.0
+
+[arenas.spectator_spawn]
+x = 0.5
+y = 72.0
+z = 0.5
+yaw = 0.0
+pitch = 45.0
+
+[arenas.bounds]
+min_x = -21
+min_y = 64
+min_z = -21
+max_x = 21
+max_y = 76
+max_z = 21
+fire_min_y = 65
+fire_max_y = 70
+
+[[arenas]]
+slug = "courtyard"
+display_name = "石砌庭院"
+template_dir = "maps/duels/courtyard"
+void_y = 50.0
+
+[arenas.spawn_a]
+x = 0.5
+y = 65.0
+z = -16.5
+yaw = 0.0
+pitch = 0.0
+
+[arenas.spawn_b]
+x = 0.5
+y = 65.0
+z = 17.5
+yaw = 180.0
+pitch = 0.0
+
+[arenas.spectator_spawn]
+x = 0.5
+y = 72.0
+z = 0.5
+yaw = 0.0
+pitch = 45.0
+
+[arenas.bounds]
+min_x = -21
+min_y = 64
+min_z = -21
+max_x = 21
+max_y = 76
+max_z = 21
+fire_min_y = 65
+fire_max_y = 70
+
+[[arenas]]
+slug = "temple"
+display_name = "沙石神殿"
+template_dir = "maps/duels/temple"
+void_y = 50.0
+
+[arenas.spawn_a]
+x = 0.5
+y = 65.0
+z = -16.5
+yaw = 0.0
+pitch = 0.0
+
+[arenas.spawn_b]
+x = 0.5
+y = 65.0
+z = 17.5
+yaw = 180.0
+pitch = 0.0
+
+[arenas.spectator_spawn]
+x = 0.5
+y = 72.0
+z = 0.5
+yaw = 0.0
+pitch = 45.0
+
+[arenas.bounds]
+min_x = -21
+min_y = 64
+min_z = -21
+max_x = 21
+max_y = 76
+max_z = 21
+fire_min_y = 65
+fire_max_y = 70

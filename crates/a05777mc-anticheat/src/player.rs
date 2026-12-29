@@ -265,12 +265,22 @@ pub struct PlayerCheckData {
     pub flight_revoke_tx_pending: bool,
     pub pending_teleport: Option<Location>,
     pub pending_teleport_ticks: u32,
+    pub pending_teleport_from_setback: bool,
     pub post_tp_zero_vy_pending: bool,
     pub exempt: bool,
     pub alerts_enabled: bool,
     pub allow_flying: bool,
     pub is_flying: bool,
     pub recent_cancelled_place: VecDeque<(BlockPos, u64)>,
+    pub recent_cancelled_breaks: VecDeque<(BlockPos, u64)>,
+    pub recent_toggled_blocks: VecDeque<(BlockPos, u64)>,
+    /// Deferred `1.17–1.20.6` pre-`UseItem` airborne stationary `PosRot` `Fly (Hover)` finding
+    /// `(ts_ms, detail_en, detail_zh, vl_weight)` held for 1 packet so `UseItem` within `25ms`
+    /// cancels it cleanly without adding VL or firing a setback.
+    pub deferred_dup_hover_fly: Option<(u64, String, String, f64)>,
+    /// Set once a stationary airborne `1.17–1.20.6` `PosRot` defers `Fly (Hover)` and cleared
+    /// only upon receiving a genuine non-stationary move (prevents repeated hover-spam abuse).
+    pub deferred_hover_used_since_real_move: bool,
 
     // Additional physics/combat context
     pub sprinting: bool,
@@ -303,6 +313,14 @@ pub struct PlayerCheckData {
     pub pending_speed_downgrade: Option<(u8, u32)>,
     pub pending_jump_downgrade: Option<(u8, u32)>,
     pub pending_haste_downgrade: Option<(u8, u32)>,
+    /// Previous Speed amplifier retained during 1-RTT arrival/expiry dual-state transition windows.
+    pub speed_amp_prev: u8,
+    /// Client tick through which `{speed_amplifier, speed_amp_prev}` dual-state search stays active.
+    pub speed_transition_until_tick: u64,
+    /// Previous Slowness amplifier retained during 1-RTT arrival/expiry dual-state transition windows.
+    pub slowness_amp_prev: u8,
+    /// Client tick through which `{slowness_amplifier, slowness_amp_prev}` dual-state search stays active.
+    pub slowness_transition_until_tick: u64,
     pub kb_grace_ticks: u32,
     pub kb_horiz_allowance: f64,
     pub kb_vy_allowance: f64,
@@ -393,8 +411,14 @@ pub struct PlayerCheckData {
     /// True immediately after a `!has_position` movement packet due to vanilla's `< 0.03` position-skip optimization.
     pub pred_uncertainty_003: bool,
     pub prev_packet_had_no_position: bool,
-    /// Accumulated prediction residual buffer for micro-movement cheats.
-    pub pred_offset_buffer: f64,
+    /// Previous tick's effective pose height (`1.8` / `1.65` / `1.5` / `0.6`) for `Phase` transitions.
+    pub prev_pose_height: f64,
+    /// Accumulated horizontal prediction residual buffer for micro-speed cheats (decoupled from vertical).
+    pub pred_horiz_offset_buffer: f64,
+    /// Accumulated vertical prediction residual buffer for micro-fly/glide cheats (decoupled from horizontal).
+    pub pred_vert_offset_buffer: f64,
+    /// Dedicated buffer for `Speed (AirStrafe)` (triggers at `>= 2.0`, drains `-1.0`, decays `-0.5`).
+    pub air_strafe_buffer: f64,
     /// Strict AntiKB prediction residual buffer.
     pub velocity_pred_buffer: f64,
     /// Exact `on_ground != predicted_ground` buffer.
@@ -407,6 +431,12 @@ pub struct PlayerCheckData {
     // Action / item / inventory / packet-order state
     pub using_item: bool,
     pub using_item_since_ms: u64,
+    /// Timestamp (ms) of the most recent item-use termination (both explicit release and consume/clear)
+    /// for 1-RTT post-consume `EntityStatus(9)` `0.2x` grace.
+    pub last_use_end_ms: u64,
+    /// Grace deadline (ms) granted when player food crosses `20 -> 19` to prevent client-side
+    /// `food == 20` right-click desync NoSlow storms.
+    pub food_eat_grace_until_ms: u64,
     pub last_using_item_is_consumable: bool,
     pub last_held_slot: Option<i16>,
     pub dup_slot_buffer: f64,
@@ -501,6 +531,9 @@ pub struct PlayerCheckData {
     /// subsequent `TransactionPong` for the same velocity does not re-queue a duplicate
     /// into `confirmed_kbs`.
     pub recently_consumed_kbs: VecDeque<(f64, f64, f64, u64)>,
+    /// Recently expired knockbacks retained for 4 movement ticks `(kb, remaining_ticks)` (max 8)
+    /// so late KB arrival never cascades into false `Fly` + `Speed` violations.
+    pub recently_expired_kbs: VecDeque<(PendingKnockback, u8)>,
 
     // Transaction / FairReach / Freeze / Lazy Decay
     pub last_decayed_tick: u64,
@@ -696,12 +729,17 @@ impl PlayerCheckData {
             flight_revoke_tx_pending: false,
             pending_teleport: None,
             pending_teleport_ticks: 0,
+            pending_teleport_from_setback: false,
             post_tp_zero_vy_pending: false,
             exempt: false,
             alerts_enabled: false,
             allow_flying,
             is_flying: false,
             recent_cancelled_place: VecDeque::with_capacity(16),
+            recent_cancelled_breaks: VecDeque::with_capacity(16),
+            recent_toggled_blocks: VecDeque::with_capacity(16),
+            deferred_dup_hover_fly: None,
+            deferred_hover_used_since_real_move: false,
             sprinting: false,
             last_sprinted_tick: 0,
             sneaking: false,
@@ -732,6 +770,10 @@ impl PlayerCheckData {
             pending_speed_downgrade: None,
             pending_jump_downgrade: None,
             pending_haste_downgrade: None,
+            speed_amp_prev: 0,
+            speed_transition_until_tick: 0,
+            slowness_amp_prev: 0,
+            slowness_transition_until_tick: 0,
             kb_grace_ticks: 0,
             kb_horiz_allowance: 0.0,
             kb_vy_allowance: 0.0,
@@ -808,7 +850,10 @@ impl PlayerCheckData {
             entity_push_hint_ticks: 0,
             pred_uncertainty_003: false,
             prev_packet_had_no_position: false,
-            pred_offset_buffer: 0.0,
+            prev_pose_height: crate::aabb::PLAYER_HEIGHT,
+            pred_horiz_offset_buffer: 0.0,
+            pred_vert_offset_buffer: 0.0,
+            air_strafe_buffer: 0.0,
             velocity_pred_buffer: 0.0,
             ground_spoof_buffer: 0.0,
             omni_sprint_buffer: 0.0,
@@ -817,6 +862,8 @@ impl PlayerCheckData {
             keepsprint_buffer: 0.0,
             using_item: false,
             using_item_since_ms: 0,
+            last_use_end_ms: 0,
+            food_eat_grace_until_ms: 0,
             last_using_item_is_consumable: false,
             last_held_slot: None,
             dup_slot_buffer: 0.0,
@@ -883,6 +930,7 @@ impl PlayerCheckData {
             tx_tracker: crate::transaction::TransactionTracker::new(),
             confirmed_kbs: VecDeque::with_capacity(8),
             recently_consumed_kbs: VecDeque::with_capacity(8),
+            recently_expired_kbs: VecDeque::with_capacity(8),
             last_decayed_tick: 0,
             has_active_decay_state: false,
             pending_teleport_tx_confirmed: false,
@@ -1178,7 +1226,10 @@ impl PlayerCheckData {
         self.movement_exempt_ticks = self.movement_exempt_ticks.max(10);
         self.pending_teleport = Some(location);
         self.pending_teleport_ticks = 10;
+        self.pending_teleport_from_setback = false;
         self.post_tp_zero_vy_pending = true;
+        self.deferred_dup_hover_fly = None;
+        self.deferred_hover_used_since_real_move = false;
         self.fly_buffer = 0.0;
         self.speed_buffer = 0.0;
         self.nofall_buffer = 0.0;
@@ -1202,6 +1253,8 @@ impl PlayerCheckData {
         self.air_ice_ticks = 0;
         self.prev_ceiling = false;
         self.recent_cancelled_place.clear();
+        self.recent_cancelled_breaks.clear();
+        self.recent_toggled_blocks.clear();
         self.pending_scaffold_place = None;
         self.pending_scaffold_places.clear();
         self.pending_attack_fov = None;
@@ -1291,7 +1344,10 @@ impl PlayerCheckData {
         self.silent_strafe_buffer = 0.0;
         self.pred_uncertainty_003 = false;
         self.prev_packet_had_no_position = false;
-        self.pred_offset_buffer = 0.0;
+        self.prev_pose_height = crate::aabb::PLAYER_HEIGHT;
+        self.pred_horiz_offset_buffer = 0.0;
+        self.pred_vert_offset_buffer = 0.0;
+        self.air_strafe_buffer = 0.0;
         self.velocity_pred_buffer = 0.0;
         self.ground_spoof_buffer = 0.0;
         self.omni_sprint_buffer = 0.0;
@@ -1302,6 +1358,8 @@ impl PlayerCheckData {
         // Reset transient action/inventory/packet-order/aim/click/KB-sync state
         self.using_item = false;
         self.using_item_since_ms = 0;
+        self.last_use_end_ms = 0;
+        self.food_eat_grace_until_ms = 0;
         self.last_using_item_is_consumable = false;
         self.dup_slot_buffer = 0.0;
         self.inv_move_buffer = 0.0;
@@ -1317,6 +1375,7 @@ impl PlayerCheckData {
         self.last_click_client_tick = None;
         self.confirmed_kbs.clear();
         self.recently_consumed_kbs.clear();
+        self.recently_expired_kbs.clear();
 
         // Reset transient Wave 3 tracking / combat / world / NoSlow state
         self.pending_teleport_tx_confirmed = false;
@@ -1496,7 +1555,9 @@ mod tests {
         data.pred_collided_horizontally = true;
         data.pred_was_in_water = true;
         data.pred_uncertainty_003 = true;
-        data.pred_offset_buffer = 1.5;
+        data.pred_horiz_offset_buffer = 1.5;
+        data.pred_vert_offset_buffer = 1.2;
+        data.air_strafe_buffer = 1.5;
         data.velocity_pred_buffer = 2.0;
         data.ground_spoof_buffer = 1.0;
         data.omni_sprint_buffer = 1.2;
@@ -1651,7 +1712,9 @@ mod tests {
         assert!(!data.pred_collided_horizontally);
         assert!(!data.pred_was_in_water);
         assert!(!data.pred_uncertainty_003);
-        assert_eq!(data.pred_offset_buffer, 0.0);
+        assert_eq!(data.pred_horiz_offset_buffer, 0.0);
+        assert_eq!(data.pred_vert_offset_buffer, 0.0);
+        assert_eq!(data.air_strafe_buffer, 0.0);
         assert_eq!(data.velocity_pred_buffer, 0.0);
         assert_eq!(data.ground_spoof_buffer, 0.0);
         assert_eq!(data.omni_sprint_buffer, 0.0);

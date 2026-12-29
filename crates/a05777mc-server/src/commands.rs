@@ -338,11 +338,15 @@ pub fn localized_plugin_name(
             "a05777mc-owner-announcer" => "a05777MC Owner Announcer",
             "a05777mc-skins" => "a05777MC Skins",
             "a05777mc-auth" => "a05777MC Auth",
+            "a05777mc-duels" => "a05777MC Duels",
             "example-plugin" => "a05777MC Example Plugin",
             _ => &meta.name,
         }
     } else {
-        &meta.name
+        match meta.id.as_str() {
+            "a05777mc-duels" => "a05777MC 决斗 (Duels)",
+            _ => &meta.name,
+        }
     }
 }
 
@@ -3686,6 +3690,27 @@ mod tests {
         assert_eq!(
             localized_plugin_name(&meta, ServerLanguage::Zh),
             "a05777MC 离线登录认证"
+        );
+    }
+
+    #[test]
+    fn localized_plugin_name_supports_duels_plugin() {
+        let meta = a05777mc_plugin::PluginMetadata {
+            id: "a05777mc-duels".to_string(),
+            name: "a05777MC Duels".to_string(),
+            version: "0.1.0".to_string(),
+            authors: vec!["a05777MC".to_string()],
+            description: "Duels".to_string(),
+            dependencies: Vec::new(),
+            api_version: a05777mc_plugin::PLUGIN_API_VERSION,
+        };
+        assert_eq!(
+            localized_plugin_name(&meta, ServerLanguage::En),
+            "a05777MC Duels"
+        );
+        assert_eq!(
+            localized_plugin_name(&meta, ServerLanguage::Zh),
+            "a05777MC 决斗 (Duels)"
         );
     }
 }

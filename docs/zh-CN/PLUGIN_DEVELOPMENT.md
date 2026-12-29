@@ -139,7 +139,7 @@ mkdir -p plugins
 cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
-仓库内置的全部 8 个官方插件均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-8-个动态插件)。
+仓库内置的全部 9 个官方插件均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-9-个动态插件)。
 
 ### 2.2 静态插件
 

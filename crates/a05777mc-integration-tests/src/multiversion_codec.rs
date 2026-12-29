@@ -869,6 +869,17 @@ pub fn encode_use_item(
     hand: i32,
     sequence: i32,
 ) -> Option<(i32, Vec<u8>)> {
+    encode_use_item_with_look(version, hand, sequence, 0.0, 0.0)
+}
+
+/// Encodes a `1.9+` `UseItem` right-click packet with explicit `1.21+` (`>= 767`) `yaw` and `pitch`.
+pub fn encode_use_item_with_look(
+    version: ProtocolVersion,
+    hand: i32,
+    sequence: i32,
+    yaw: f32,
+    pitch: f32,
+) -> Option<(i32, Vec<u8>)> {
     let id = version.serverbound_ids().use_item;
     if id == NO_PACKET_ID {
         return None;
@@ -880,8 +891,8 @@ pub fn encode_use_item(
     }
     if version.protocol >= 767 {
         // 1.21+ (>= 767) appends yaw and pitch floats.
-        w.write_f32(0.0);
-        w.write_f32(0.0);
+        w.write_f32(yaw);
+        w.write_f32(pitch);
     }
     Some((id, w.into_inner()))
 }
@@ -2381,6 +2392,25 @@ fn decode_play_clientbound_inner(
 
     if packet_id == ids.explosion {
         return decode_explosion(version, &mut r);
+    }
+
+    if ids.effect != NO_PACKET_ID && packet_id == ids.effect {
+        let effect_id = r.read_i32()?;
+        let location = read_versioned_position(&mut r, version)?;
+        let data = r.read_i32()?;
+        let disable_relative_volume = r.read_bool()?;
+        if !r.is_empty() {
+            bail!(
+                "trailing {} bytes in Effect for {version}",
+                r.remaining()
+            );
+        }
+        return Ok(DecodedClientbound::plain(PlayClientbound::Effect {
+            effect_id,
+            location,
+            data,
+            disable_relative_volume,
+        }));
     }
 
     if packet_id == ids.sound_effect {
@@ -5994,5 +6024,76 @@ mod tests {
             decode_play_clientbound(ProtocolVersion::V1_21_4, *rel_id, rel_payload).unwrap();
         assert_eq!(rel_dec.raw_packet_id, 0x2F);
         assert_eq!(rel_dec.entity_wire_delta_4096, Some((512, -256, 1024)));
+    }
+
+    #[test]
+    fn effect_and_splash_potion_wire_decode_across_1_8_9_1_21_4_and_26_4_1() {
+        let loc = BlockPos::new(12, 65, -8);
+        let splash_effect = PlayClientbound::Effect {
+            effect_id: 2002,
+            location: loc,
+            data: 16421,
+            disable_relative_volume: false,
+        };
+
+        // 1.8.9 keeps 2002 + legacy potion damage 16421
+        {
+            let mut vt = VersionTranslator::new(ProtocolVersion::V1_8_9);
+            let frames = vt.encode_play_clientbound(&splash_effect).unwrap();
+            assert_eq!(frames.len(), 1);
+            let dec =
+                decode_play_clientbound(ProtocolVersion::V1_8_9, frames[0].0, &frames[0].1)
+                    .unwrap();
+            assert_eq!(dec.packet, splash_effect);
+        }
+
+        // 1.21.4 and 26.4.1 translate instant splash heal to 2007 + RGB 0xF82423
+        for ver in [ProtocolVersion::V1_21_4, ProtocolVersion::V26_4_1] {
+            let mut vt = VersionTranslator::new(ver);
+            let frames = vt.encode_play_clientbound(&splash_effect).unwrap();
+            assert_eq!(frames.len(), 1);
+            let dec = decode_play_clientbound(ver, frames[0].0, &frames[0].1).unwrap();
+            assert_eq!(
+                dec.packet,
+                PlayClientbound::Effect {
+                    effect_id: 2007,
+                    location: loc,
+                    data: 0xF82423,
+                    disable_relative_volume: false,
+                }
+            );
+
+            // SpawnObject(kind=73, data=16421) emits SpawnObject + synthesized EntityMetadata
+            let sp = PlayClientbound::SpawnObject {
+                entity_id: EntityId(77),
+                kind: 73,
+                x: 32,
+                y: 2080,
+                z: -32,
+                pitch: 0,
+                yaw: 0,
+                data: 16421,
+                velocity: Some((0, -2000, 0)),
+            };
+            let sp_frames = vt.encode_play_clientbound(&sp).unwrap();
+            assert_eq!(
+                sp_frames.len(),
+                2,
+                "{ver} splash potion SpawnObject must also emit synthesized EntityMetadata"
+            );
+            let dec_sp = decode_play_clientbound(ver, sp_frames[0].0, &sp_frames[0].1).unwrap();
+            assert_eq!(
+                dec_sp.spawned_player_entity_type,
+                Some(generated::object_type_to_wire(ver.protocol, 73))
+            );
+            let dec_meta = decode_play_clientbound(ver, sp_frames[1].0, &sp_frames[1].1).unwrap();
+            assert!(matches!(
+                dec_meta.packet,
+                PlayClientbound::EntityMetadata {
+                    entity_id: EntityId(77),
+                    ..
+                }
+            ));
+        }
     }
 }

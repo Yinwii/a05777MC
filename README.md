@@ -2,7 +2,7 @@
 
 # a05777MC
 
-**A Rust Minecraft BedWars server: supports 1.8.9–26.4.1+ without ViaVersion, ~60 MiB RAM at 200 players, unzip and run.**
+**A Rust Minecraft BedWars & Duels server: supports 1.8.9–26.4.1+ without ViaVersion, ~60 MiB RAM at 200 players, unzip and run.**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Release](https://img.shields.io/github/v/release/a0571145/a05777MC)](https://github.com/a0571145/a05777MC/releases/latest)
@@ -15,22 +15,22 @@
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
 > **Public Test Server:** Connect directly with any Minecraft Java Edition client (**1.8.9–26.4.1+**) at `test.rustmc.dev`  
-> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.76`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 14.0 MiB / Windows 25.9 MiB)
+> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.77`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/tag/v0.0.77) (Linux 15.2 MiB / Windows 28.2 MiB)
 
 ---
 
 ## Quick Start
 
-Download the `v0.0.76` archive (bundles `a05777mc-server`, 7 default-enabled built-in plugins + 8 optional `.so`/`.dll` files under `plugins-cdylib/`, the hub lobby, and 18 original BedWars maps; no JVM or ViaVersion required) and run:
+Download the `v0.0.77` archive (bundles `a05777mc-server`, 8 default-enabled built-in plugins + 9 optional `.so`/`.dll` files under `plugins-cdylib/`, the hub lobby, 18 original BedWars maps, and 3 original Duels arenas; no JVM or ViaVersion required) and run:
 
 ```bash
-# Linux x86_64 (14.0 MiB bundle)
-curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.76/a05777mc-v0.0.76-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.76-linux-x86_64.tar.gz && cd a05777mc-v0.0.76-linux-x86_64
+# Linux x86_64 (15.2 MiB bundle)
+curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.77/a05777mc-v0.0.77-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.77-linux-x86_64.tar.gz && cd a05777mc-v0.0.77-linux-x86_64
 ./start-en.sh    # or ./start.sh for Simplified Chinese
 ```
 
-On Windows, download [`a05777mc-v0.0.76-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.76/a05777mc-v0.0.76-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
+On Windows, download [`a05777mc-v0.0.77-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.77/a05777mc-v0.0.77-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
 
 > **Note:** The prebuilt bundle ships with `online_mode = false` in `server.en.toml` for local testing. In standalone offline mode, the built-in `a05777mc-auth` plugin is active by default (`/register` and `/login`, configured in `config/auth.toml`, or disable with `--no-auth`). Before exposing a server to the public internet, set `online_mode = true` under `[network]` in `server.toml` / `server.en.toml` (built-in Mojang session verification including pure-Rust 26.4+ X25519 login encryption; `a05777mc-auth` disables automatically in online mode and in BungeeCord/Velocity proxy mode unless opted back in via `config/auth.toml`).
 
@@ -40,11 +40,11 @@ On Windows, download [`a05777mc-v0.0.76-windows-x86_64.zip`](https://github.com/
 
 Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion proxies, separate BedWars plugins, and manually sourced maps. `a05777MC` builds its internal engine around **Minecraft 1.8.9 (Protocol 47)** combat and block physics and translates newer clients at the connection edge.
 
-| Aspect | a05777MC (`v0.0.76`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
+| Aspect | a05777MC (`v0.0.77`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
 | :--- | :--- | :--- |
 | **Memory (200 players)** | `59.24 MiB` total RSS (`~0.115 MiB/player`) | Typically `2–4 GiB` JVM heap + proxy overhead |
 | **Cross-Version Support** | Native `1.8.9–26.4.1+` (51 versions) in-process, no proxy | Requires Velocity/Bungee + ViaVersion + ViaBackwards |
-| **Included Content** | Single zip: Hub Lobby + 18 original BedWars maps (36 configs) + 7 default plugins (incl. Auth & Skins) | Manual plugin wiring, config tuning, and map sourcing |
+| **Included Content** | Single zip: Hub Lobby + 18 original BedWars maps (36 configs) + 3 original Duels arenas + 8 default plugins (incl. Duels, Auth & Skins) | Manual plugin wiring, config tuning, and map sourcing |
 | **Startup & Arena Reset** | `44 ms` cold boot (`11.3 MiB` idle); post-match **diff rollback** (reverts modified blocks only) | Tens of seconds JVM boot; world copy or full chunk reload |
 
 ---
@@ -56,7 +56,7 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
 </p>
 
 - **Edge `VersionTranslator` (Protocol `47–779+`):** 1.8.9 clients hit the native codec directly. Newer clients get automatic `1.20.2+` Configuration phase handling, 24-section chunks, anonymous Network NBT text, `1.20.5+` Data Components, and flattened block/item mapping.
-- **1.8.9 PvP Feel on Modern Clients:** Automatically sends `generic.attack_speed = 1024.0` to `1.9+` clients so swing cooldowns stay consistent across versions.
+- **1.8.9 PvP Feel on Modern Clients:** Automatically sends `generic.attack_speed = 1024.0` to `1.9+` clients so swing cooldowns stay consistent across versions, along with 1.8.9 Fishing Rod knockback, Splash Healing & drinkable potions (returning empty glass bottles), Fire Aspect & Flint and Steel ignition/burning/extinguishing, and NoDebuff Ender Pearl cooldowns across `1.8.9–26.4.1+`.
 - **Pure-Rust 26.4+ Login Crypto:** Tested with the official Minecraft `26.4` and `26.4.1` clients. Pure-Rust RFC 7748 `X25519` + RFC 5869 `HKDF-SHA256` + `HMAC-SHA256` + separate-key/IV `AES-128-CFB8` and deferred Login compression (no C crypto dependencies), plus `rsa 0.10` constant-time implicit rejection for `1.8.9–26.3`.
 
 ---
@@ -67,9 +67,10 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
   <img src="docs/assets/arenas-18-overview.png" alt="All 18 original procedurally generated BedWars arenas rendered from .mca worlds" width="880" />
 </p>
 
-- **No Third-Party Maps:** All 18 themed Anvil `.mca` arenas (36 configs: 8 Solo, 8 Doubles, 6 Trios, 6 Quads, 4 4v4, 4 Rush) and the [bw_lobby](maps/bw_lobby) hub (7 live-count NPCs + 11-step East Parkour spiral) are deterministically generated in Rust (`cargo run --release -p a05777mc-world --bin build_maps`) under **AGPL-3.0-only**.
+- **No Third-Party Maps:** All 18 themed Anvil `.mca` BedWars arenas (36 configs: 8 Solo, 8 Doubles, 6 Trios, 6 Quads, 4 4v4, 4 Rush), 3 flat `48×48` Duels arenas (`colosseum`, `courtyard`, `temple`), and the [bw_lobby](maps/bw_lobby) hub (7 BedWars live-count NPCs + Duels lobby NPC + 11-step East Parkour spiral) are deterministically generated in Rust (`cargo run --release -p a05777mc-world --bin build_maps`) under **AGPL-3.0-only**.
 - **Automated Map Checks:** Every generated arena is verified for exact `0.0`-block symmetry, anti-reskin `3D IoU <= 0.45`, minimum walkable light `>= 8`, and 3-layer Rush bed defense. See [maps/SOURCES.md](maps/SOURCES.md).
 - **Full BedWars Gameplay & Diff Rollback:** 8-category shop, persistent quick-buy, 4-tier downgradable tools, permanent armor, team upgrades, 3-slot FIFO traps, 10 tactical items, lazy world loading, automatic idle-arena unloading, and incremental block-diff rollback.
+- **Classic & NoDebuff Duels (`a05777mc-duels`):** Built-in `1v1` and `2v2` Duels across 3 flat `48×48` arenas (`colosseum`, `courtyard`, `temple`) with a `/duel` selector menu, queues, player challenges, spectating, a lobby NPC, persistent wins/streaks stats & leaderboards, NoDebuff 16s Ender Pearl cooldown & hunger drain, and Auth & BedWars isolation (disable with `--no-duels`).
 
 ---
 
@@ -90,11 +91,11 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
 | **200-player single lobby** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB` (`~0.115 MiB/player`) | `521k+ pkt/s`, `0.00 MiB` leak drift across waves |
 | **160-player 10-arena BedWars** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` main-tick `fsync` stalls, auto idle-arena unload |
 
-**Implementation Notes & Recent Releases (`v0.0.5` – `v0.0.76`):**
+**Implementation Notes & Recent Releases (`v0.0.5` – `v0.0.77`):**
 - **Performance:** Per-connection Tokio tasks with bounded `<= 32 B` `OutboundPacket` queues, SIMD `zlib-rs` thread-local reusable compressors, bounded `ChunkWireCache` with empty-void fast path, reverse `tracked_by` index + 20 Hz combined movement pre-framing, spatial chunk bucketing, copy-on-write `EventBus`, and async coalescing `FileStatsStorage`.
 - **Dual-Mode Plugin SDK (`cdylib` + `rlib`):** Load `.so`/`.dylib`/`.dll` plugins or statically link `rlib`s sharing 27 system events, 17 BedWars events, 10 extension hooks, `Arc<dyn BedwarsApi>`, and `Arc<dyn AuthApi>`. Cross-DSO safety uses 128-bit schema IDs, layout checks, and build-time `A05777MC_ABI_FINGERPRINT` verification instead of `TypeId`.
 - **Built-In Offline Auth (`a05777mc-auth`):** AuthMe-style account registration and login enabled by default in standalone offline mode and automatically disabled when `online_mode = true` or `bungeecord.enabled = true` (set `require_in_bungeecord_mode = true` in `config/auth.toml` only on a dedicated offline proxy AuthLobby, or disable completely with `--no-auth`). Uses non-blocking PBKDF2-HMAC-SHA256 hashing (`120,000` default iterations), same-IP session resume, pre-login lockdown, IP-scoped brute-force lockouts, `0o600` atomic JSON storage, and log password redaction.
-- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and anticheat false positives, `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support, `v0.0.7` Anticheat v2 prediction engine with Silent-Aim checks and false-positive fixes, `v0.0.71` Mojang-signed Lobby & BedWars NPC skins + 1.8.9 in-match skin visibility lifecycle fix, `v0.0.72` rebuilt hub lobby map (`maps/bw_lobby`), official Chinese HTTPS download mirror, and 1.8.9–1.15.2 stale block-entity rendering fix on same-dimension cross-world transfers, `v0.0.73` built-in `a05777mc-auth` plugin with cross-plugin `AuthApi`/`PlayerAuthSuccessEvent` integration, `v0.0.74` automatic `a05777mc-auth` disable in BungeeCord/Velocity proxy mode (`require_in_bungeecord_mode = false`) plus live-verified compatibility with BungeeCord, Waterfall, and Velocity (`legacy` forwarding), `v0.0.75` strictly IP-scoped brute-force lockouts in `a05777mc-auth` (`(IP + account)` pair lockout plus `3×` per-IP cross-account spray lockout, preventing attackers from locking legitimate players out from other IPs), `v0.0.75-1` fixes for `1.21.2–26.2` `EntityPositionSync` and `ClientTickEnd` handling, entity tracker `KeepTracked` deduplication, BedWars spectator return gamemode/invisibility ordering, and `1.21.4` / TCP-relay anticheat false positives, and `v0.0.76` anticheat engine upgrade: 20 Hz combat-scoped transaction tracking (`EntityPosBatch` with `1/32` wire quantization, 3-tick interpolation, and FairReach anti-Backtrack clamping), Vanilla 65536 + OptiFine FastMath 4096 dual-branch trig LUTs (`BASE_RESIDUAL_TOL = 0.003`), micro-AntiKB (`velocity_pred_buffer`) and strict 1.8.9 `0.6x` sprint/KB-enchant rules (`velocity` default `kick`), KeepSprint coverage under Speed II and post-KB combat, 3-tier 1.8.9 Packet AutoBlock and short-window NoSlow (respecting `MC-152728`), 50/100-click statistical AutoClicker plus RMB detector, pure-Rust 32-tick local ML Aim classifier, BedWars defense-shell occlusion plus FastPlace/Tower/SafeWalk and tiered FastBreak, contextual combat/bridging Blink cap, 8-packet `PostPacket` and `ConfirmTransaction accepted` check, optional `hide_enemy_health_and_enchants` (default `false`), stack `RaycastWorldCache` raycast optimization, zero-lock TLS config caching, and O(1) lazy VL decay. Verified with **0** Clippy warnings (`-D warnings`).
+- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and anticheat false positives, `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support, `v0.0.7` Anticheat v2 prediction engine with Silent-Aim checks and false-positive fixes, `v0.0.71` Mojang-signed Lobby & BedWars NPC skins + 1.8.9 in-match skin visibility lifecycle fix, `v0.0.72` rebuilt hub lobby map (`maps/bw_lobby`), official Chinese HTTPS download mirror, and 1.8.9–1.15.2 stale block-entity rendering fix on same-dimension cross-world transfers, `v0.0.73` built-in `a05777mc-auth` plugin with cross-plugin `AuthApi`/`PlayerAuthSuccessEvent` integration, `v0.0.74` automatic `a05777mc-auth` disable in BungeeCord/Velocity proxy mode (`require_in_bungeecord_mode = false`) plus live-verified compatibility with BungeeCord, Waterfall, and Velocity (`legacy` forwarding), `v0.0.75` strictly IP-scoped brute-force lockouts in `a05777mc-auth` (`(IP + account)` pair lockout plus `3×` per-IP cross-account spray lockout, preventing attackers from locking legitimate players out from other IPs), `v0.0.75-1` fixes for `1.21.2–26.2` `EntityPositionSync` and `ClientTickEnd` handling, entity tracker `KeepTracked` deduplication, BedWars spectator return gamemode/invisibility ordering, and `1.21.4` / TCP-relay anticheat false positives, `v0.0.76` anticheat engine upgrade: 20 Hz combat-scoped transaction tracking (`EntityPosBatch` with `1/32` wire quantization, 3-tick interpolation, and FairReach anti-Backtrack clamping), Vanilla 65536 + OptiFine FastMath 4096 dual-branch trig LUTs (`BASE_RESIDUAL_TOL = 0.003`), micro-AntiKB (`velocity_pred_buffer`) and strict 1.8.9 `0.6x` sprint/KB-enchant rules (`velocity` default `kick`), KeepSprint coverage under Speed II and post-KB combat, 3-tier 1.8.9 Packet AutoBlock and short-window NoSlow (respecting `MC-152728`), 50/100-click statistical AutoClicker plus RMB detector, pure-Rust 32-tick local ML Aim classifier, BedWars defense-shell occlusion plus FastPlace/Tower/SafeWalk and tiered FastBreak, contextual combat/bridging Blink cap, 8-packet `PostPacket` and `ConfirmTransaction accepted` check, optional `hide_enemy_health_and_enchants` (default `false`), stack `RaycastWorldCache` raycast optimization, zero-lock TLS config caching, and O(1) lazy VL decay, and `v0.0.77` built-in Classic & NoDebuff Duels (`a05777mc-duels`, `1v1` & `2v2`, `/duel` selector menu, queues, challenges, spectating, lobby NPC, wins/streaks stats & leaderboard, 3 flat `48×48` arenas `colosseum` / `courtyard` / `temple`, Auth & BedWars isolation, `--no-duels`), 1.8.9 PvP combat mechanics across `1.8.9–26.4.1+` (Fishing Rod knockback, Splash Healing & drinkable potions returning empty glass bottles, Fire Aspect & Flint and Steel ignition/burning/extinguishing, and NoDebuff 16s Ender Pearl cooldown & hunger drain), and reduced Speed, Fly, and Phase anticheat false positives across `1.8.9–26.4.1+` (decoupled/drained prediction buffers, generalized `<0.03` skip & potion/knockback transitions, neighbor-aware `1.13+` block/chunk sync, exact wall/partial-block collision boxes, and Survival cancelled-break grace). Verified with **0** Clippy warnings (`-D warnings`).
 - **Built-In Prediction Anticheat (`a05777mc-anticheat` v2):** Clean-room `AGPL-3.0-only` Grim-inspired in-process engine covering 14 check families with 1:1 vanilla 3D movement prediction (Vanilla + OptiFine FastMath dual-branch LUTs), zero-allocation 3D multi-box collision & `RaycastWorldCache` occlusion, 20 Hz combat-scoped transaction tracking & FairReach (`ConfirmTransaction` / `CommonPing`), raycast Reach/Hitbox, GCD + local ML aim analysis, statistical/entropy AutoClicker, and tiered tick-based FastBreak/BedFucker. See [docs/ANTICHEAT.md](docs/ANTICHEAT.md).
 - **Bilingual (`en` / `zh`):** Switch all commands, menus, arena names, scoreboards, lobby NPCs, and alerts via `language = "en"` or `--lang en`.
 
@@ -102,7 +103,7 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
 
 ## Scope & Limitations
 
-- **Not a vanilla survival server:** `a05777MC` is intentionally scoped to 1.8.9 minigames and BedWars. Vanilla survival mechanics, redstone, and full mob AI are out of scope.
+- **Not a vanilla survival server:** `a05777MC` is intentionally scoped to 1.8.9 minigames, BedWars, and PvP Duels. Vanilla survival mechanics, redstone, and full mob AI are out of scope.
 - **BedWars-scoped prediction anticheat:** `a05777mc-anticheat` v2 is a rewritten, clean-room Grim-inspired engine covering 14 check families with 1:1 3D movement prediction, cross-version transaction ping-pong sync, raycast Reach/Hitbox, rotation GCD, and entropy AutoClicker tailored to 1.8.9 BedWars & multi-version `1.8.9–26.4.1+` clients. Non-1.8.9 survival movement mechanics (such as Elytra gliding, Riptide tridents, vehicle physics, and Wind Charges) remain intentionally out of scope, and no server-side anticheat can guarantee 100% detection against every custom bypass. See [docs/ANTICHEAT.md](docs/ANTICHEAT.md).
 
 ---
@@ -124,9 +125,9 @@ cp server.toml.example server.toml
 cargo run -p a05777mc-server -- --config server.toml --lang en
 ```
 
-If `--config` points to a missing file, the server writes defaults there automatically (`language = "zh"`, `online_mode = true`). When started from the repository root, `a05777mc-server` registers all 7 default-enabled built-in plugins automatically if `config/` and [maps/bw_lobby](maps/bw_lobby) exist (`a05777mc-example-plugin` is opt-in via `--with-example-plugin`, for 8 built-in plugins total). Dropping a `.so`, `.dylib`, or `.dll` with the same plugin ID into `plugins/` overrides the built-in copy.
+If `--config` points to a missing file, the server writes defaults there automatically (`language = "zh"`, `online_mode = true`). When started from the repository root, `a05777mc-server` registers all 8 default-enabled built-in plugins automatically if `config/` and [maps/bw_lobby](maps/bw_lobby) exist (`a05777mc-example-plugin` is opt-in via `--with-example-plugin`, for 9 built-in plugins total). Dropping a `.so`, `.dylib`, or `.dll` with the same plugin ID into `plugins/` overrides the built-in copy.
 
-Common CLI flags (all 27 flags are listed in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#3-cli-flags)):
+Common CLI flags (all 30 flags are listed in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#3-cli-flags)):
 
 | Flag | Default | Purpose |
 | :--- | :--- | :--- |
@@ -134,28 +135,28 @@ Common CLI flags (all 27 flags are listed in [docs/CONFIGURATION.md](docs/CONFIG
 | `--lang <zh\|en>` | config value | Override server UI and log language (`zh` or `en`). |
 | `--bind <ADDR>` | config value | Override TCP listen address, e.g. `127.0.0.1:25566`. |
 | `--bungeecord` | `false` | Enable BungeeCord forwarding and force `network.online_mode = false`. |
-| `--no-bedwars`, `--no-lobby`, `--no-auth` | `false` | Disable individual built-in plugins (all 8 built-ins have `--no-*` flags). |
+| `--no-bedwars`, `--no-duels`, `--no-lobby`, `--no-auth` | `false` | Disable individual built-in plugins (all 9 built-ins have `--no-*` flags). |
 | `--log-level <LEVEL>` | `info` | Filter logs (`error`, `warn`, `info`, `debug`, `trace`). |
 
-### 2. Building and Loading All 8 Dynamic Plugins
+### 2. Building and Loading All 9 Dynamic Plugins
 
 ```bash
 # Produces .so on Linux, .dylib on macOS, .dll on Windows
-cargo build --release --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
+cargo build --release --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-duels -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 
 mkdir -p plugins
-cp target/release/liba05777mc_{example_plugin,bedwars,lobby,bwaddons,killtitle,owner_announcer,skins,auth}.so plugins/
+cp target/release/liba05777mc_{example_plugin,bedwars,duels,lobby,bwaddons,killtitle,owner_announcer,skins,auth}.so plugins/
 
 # Disable built-in fallbacks to verify loading purely from plugins/
-cargo run -p a05777mc-server -- --no-example-plugin --no-bedwars --no-bwaddons --no-lobby --no-killtitle --no-owner-announcer --no-skins --no-auth
+cargo run -p a05777mc-server -- --no-example-plugin --no-bedwars --no-duels --no-bwaddons --no-lobby --no-killtitle --no-owner-announcer --no-skins --no-auth
 ```
 
 ### 3. Tests and Clippy
 
-Dynamic-loading tests expect debug shared libraries in `target/debug/`, so build the 8 plugin libraries before running the full test suite:
+Dynamic-loading tests expect debug shared libraries in `target/debug/`, so build the 9 plugin libraries before running the full test suite:
 
 ```bash
-cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
+cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-duels -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
@@ -177,7 +178,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 </details>
 
 <details>
-<summary><strong>Workspace Architecture (17 Crates)</strong></summary>
+<summary><strong>Workspace Architecture (18 Crates)</strong></summary>
 
 All workspace crates, binaries, and plugins use the `a05777mc-*` prefix (with `a05777mc_*` for exported plugin FFI symbols).
 
@@ -192,6 +193,7 @@ All workspace crates, binaries, and plugins use the `a05777mc-*` prefix (with `a
 | `a05777mc-example-plugin` | Reference `rlib` + `cdylib` plugin (bedrock protection, join title, `/hub`, `/bcinfo`, `/welcome`). | [crates/a05777mc-example-plugin](crates/a05777mc-example-plugin) |
 | `a05777mc-bedwars-api` | Lightweight contract crate defining `BedwarsApi`, 17 BedWars events, and 10 extension hooks. | [crates/a05777mc-bedwars-api](crates/a05777mc-bedwars-api) |
 | `a05777mc-bedwars` | Multi-arena BedWars engine (`rlib` + `cdylib`) supporting lazy loading across 18 original worlds (36 arena configs). | [crates/a05777mc-bedwars](crates/a05777mc-bedwars) |
+| `a05777mc-duels` | Classic & NoDebuff `1v1`/`2v2` Duels (`rlib` + `cdylib`) with `/duel` menu, queues, challenges, spectating, lobby NPC, stats/leaderboards, and 3 flat `48×48` arenas. | [crates/a05777mc-duels](crates/a05777mc-duels) |
 | `a05777mc-lobby` | Hub lobby plugin (`rlib` + `cdylib`) for 7 NPCs, holograms, mode selector GUI, and scoreboard. | [crates/a05777mc-lobby](crates/a05777mc-lobby) |
 | `a05777mc-bwaddons` | BedWars gameplay addons (`rlib` + `cdylib`): Quick Deposit and Rush Mode. | [crates/a05777mc-bwaddons](crates/a05777mc-bwaddons) |
 | `a05777mc-killtitle` | Persistent 4-tier kill titles (`rlib` + `cdylib`) with chat prefixes and Tablist sorting. | [crates/a05777mc-killtitle](crates/a05777mc-killtitle) |
@@ -204,7 +206,7 @@ All workspace crates, binaries, and plugins use the `a05777mc-*` prefix (with `a
 </details>
 
 <details>
-<summary><strong>Commands Reference (19 Core + 13 Plugin Commands)</strong></summary>
+<summary><strong>Commands Reference (19 Core + 14 Plugin Commands)</strong></summary>
 
 ### Core Server Commands (19)
 
@@ -232,11 +234,12 @@ Defined in [crates/a05777mc-server/src/commands.rs](crates/a05777mc-server/src/c
 | `/bungee` | — | `/bungee <connect <server> [player] \| servers \| server \| count <server>>` | `a05777mc.command.bungee` | Send BungeeCord plugin messages. |
 | `/ac` | `anticheat` | `/ac <status \| alerts \| violations <player> \| exempt <player> [on\|off] \| reset <player> \| toggle <check> \| reload>` | `a05777mc.anticheat.admin` | Inspect anticheat state, manage VL/exemptions, and reload config. |
 
-### Built-In Plugin Commands (13)
+### Built-In Plugin Commands (14)
 
 | Command | Aliases | Plugin | Permission | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `/bw` | `bedwars` | `a05777mc-bedwars` | none / `a05777mc.bedwars.admin` | BedWars commands: `join`, `leave`, `rejoin`, `stats`, `quickbuy`, `shop`, `upgrades`, `shout`, `list`, `forcestart`, `forcestop`, `admin`. See [docs/BEDWARS.md](docs/BEDWARS.md). |
+| `/duel` | `duels`, `1v1` | `a05777mc-duels` | none | Classic & NoDebuff `1v1`/`2v2` Duels: open selector menu, `queue`, `leave`, `accept`, `decline`, `stats`, `top`, `spectate`, or challenge `<player>`. |
 | `/lobby` | — | `a05777mc-lobby` | none | Leave any arena, return to the lobby, and reset hotbar + scoreboard. Also registers `/hub`. |
 | `/npc` | — | `a05777mc-lobby` | `a05777mc.lobby.admin` | Manage lobby NPCs: `/npc <list \| reload \| tp <id>>`. |
 | `/setlobby` | — | `a05777mc-lobby` | `a05777mc.lobby.admin` | Save current coordinates to [config/lobby.toml](config/lobby.toml) as the lobby spawn. |
@@ -263,4 +266,4 @@ Defined in [crates/a05777mc-server/src/commands.rs](crates/a05777mc-server/src/c
 
 ## License
 
-a05777MC source code and all 18 original procedural BedWars worlds + `bw_lobby` under `maps/` are licensed under **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**, with zero third-party copyrighted map assets. See [LICENSE](LICENSE) and [maps/SOURCES.md](maps/SOURCES.md).
+a05777MC source code and all 18 original procedural BedWars worlds, 3 original Duels arenas, and `bw_lobby` under `maps/` are licensed under **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**, with zero third-party copyrighted map assets. See [LICENSE](LICENSE) and [maps/SOURCES.md](maps/SOURCES.md).

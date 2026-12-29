@@ -4,13 +4,13 @@
 
 ## 1. 全量测试与 Clippy 检查
 
-跑 `cargo test --workspace` 前有一件事容易漏：涉及动态库加载的测试会直接从 `target/debug/` 读取编译好的 8 个插件共享库。如果没先编这 8 个 `cdylib` 目标，动态加载用例会因为找不到 `.so`/`.dylib`/`.dll` 而失败：
+跑 `cargo test --workspace` 前有一件事容易漏：涉及动态库加载的测试会直接从 `target/debug/` 读取编译好的 9 个插件共享库。如果没先编这 9 个 `cdylib` 目标，动态加载用例会因为找不到 `.so`/`.dylib`/`.dll` 而失败：
 
 ```bash
-# 定义全部 8 个双模式插件包名（数组写法兼容 bash 与 zsh）
-PLUGINS=(-p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth)
+# 定义全部 9 个双模式插件包名（数组写法兼容 bash 与 zsh）
+PLUGINS=(-p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-duels -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth)
 
-# 1. 先编译全部 8 个插件共享库到 target/debug/
+# 1. 先编译全部 9 个插件共享库到 target/debug/
 cargo build --lib "${PLUGINS[@]}"
 
 # 2. 运行工作区全部单元、资产与真实 TCP 端到端测试
@@ -34,7 +34,7 @@ cargo test -p a05777mc-world --test assets_integrity
 # 内置反作弊单元测试与物理防误报回归
 cargo test -p a05777mc-anticheat
 
-# 插件 SDK、BedWars API 与全部 8 个官方插件
+# 插件 SDK、BedWars API 与全部 9 个官方插件
 cargo test -p a05777mc-plugin -p a05777mc-bedwars-api "${PLUGINS[@]}"
 
 # 服务端核心单元测试
@@ -43,6 +43,7 @@ cargo test -p a05777mc-server
 # 单独跑某个真实 TCP 端到端套件
 cargo test -p a05777mc-integration-tests --test skins_e2e
 cargo test -p a05777mc-integration-tests --test auth_e2e
+cargo test -p a05777mc-integration-tests --test duels_e2e
 cargo test -p a05777mc-integration-tests --test hypixel_maps_e2e
 cargo test -p a05777mc-integration-tests --test special_plugins_e2e
 cargo test -p a05777mc-integration-tests --test bilingual_english_e2e
@@ -53,7 +54,7 @@ cargo test -p a05777mc-integration-tests
 
 ## 2. 测试覆盖矩阵
 
-### 2.1 工作区 17 个 Crate 覆盖重点
+### 2.1 工作区 18 个 Crate 覆盖重点
 
 | Crate | 覆盖重点 |
 | :--- | :--- |
@@ -66,6 +67,7 @@ cargo test -p a05777mc-integration-tests
 | `a05777mc-example-plugin` | 静态加载、单 `.so` 与目录动态发现、`/hub` 冲突保护、`/bcinfo` 权限校验、基岩层保护与双语切换 |
 | `a05777mc-bedwars-api` | 队伍颜色与模式枚举、声望/等级公式、配置往返及全部 17 类 BedWars 事件派发与取消 |
 | `a05777mc-bedwars` | 139 份配置加载、惰性世界加载、中英双语界面与地图名、商店/升级/陷阱/10 种道具、Addon 钩子、防刷与容器清理、重连、无死锁回调与增量回滚 |
+| `a05777mc-duels` | `config/duels.toml` 与 `config/duels.en.toml`、Classic/NoDebuff 装备、1v1/2v2 排队/约战/观战、大厅 NPC、3 张池化竞技场、战绩排行、Auth/BedWars 隔离与动态 `.so` 加载 |
 | `a05777mc-lobby` | `config/lobby.toml` 与 `config/lobby.en.toml` 加载、无 `BedwarsApi` 时正常回退默认战绩、`/setlobby` 原子写盘、玩家可见性冷却、NPC 距离校验与动态 `.so` 加载 |
 | `a05777mc-bwaddons` | `bwaddons.toml` 解析、左键快速存箱与满箱余量保护、极速起床三层包床/4 级熔炉/极速搭桥与动态 `.so` 加载 |
 | `a05777mc-killtitle` | 4 阶击杀门槛、双语称号前缀、晋升播报、BedWars 与原版死亡去重、Tablist 排序与延迟重同步、聊天防重、后台 JSON 落盘与动态 `.so` 加载 |
@@ -105,7 +107,7 @@ cargo test -p a05777mc-integration-tests
    - 用 `/bw list` 分页浏览 139 个房间，通过 `/bw join rush` 或 `/bw join airshow` 进入房间并 `/bw forcestart` 开局。
    - 控制台执行 `op <玩家>` 后，用 `/ac status`、`/ac alerts`、`/ac violations <玩家>` 核对反作弊状态。
 
-如需以纯外部动态库模式验证全部 8 个 `.so`/`.dylib`/`.dll` 插件，按 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-8-个动态插件) 的 Release 构建与启动命令操作即可。
+如需以纯外部动态库模式验证全部 9 个 `.so`/`.dylib`/`.dll` 插件，按 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-9-个动态插件) 的 Release 构建与启动命令操作即可。
 
 ### 3.2 挂接 BungeeCord / Waterfall / Velocity 联调
 

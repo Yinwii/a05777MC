@@ -2198,7 +2198,7 @@ async fn qa_bilingual_zh_en_alerts_all_v2_subchecks_e2e() -> anyhow::Result<()> 
         }
         let mut vz = None;
         let mut ve = None;
-        for step in 0..3u64 {
+        for step in 0..7u64 {
             let ts = 480 + step * 50;
             let tick = 10 + step;
             if vz.is_none() {

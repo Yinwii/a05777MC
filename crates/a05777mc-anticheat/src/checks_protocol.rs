@@ -208,6 +208,17 @@ pub fn confirm_dup_posrot_use_item(player: &mut PlayerCheckData, now_ms: u64) {
     player.unconfirmed_dup_posrot_ms = None;
     player.last_dup_posrot_ms = None;
 
+    let had_deferred_hover = player
+        .deferred_dup_hover_fly
+        .as_ref()
+        .is_some_and(|(ts, _, _, _)| now_ms.saturating_sub(*ts) <= DUP_POSROT_FOLLOWUP_MAX_MS);
+    if had_deferred_hover {
+        if let Some((ts, _, _, _)) = player.deferred_dup_hover_fly.take() {
+            player.pending_dup_posrot_ms = Some(ts);
+            player.dup_posrot_refund_credit = true;
+        }
+    }
+
     let has_pending = player
         .pending_dup_posrot_ms
         .is_some_and(|ts| now_ms.saturating_sub(ts) <= DUP_POSROT_CONFIRM_WINDOW_MS);
@@ -227,7 +238,7 @@ pub fn confirm_dup_posrot_use_item(player: &mut PlayerCheckData, now_ms: u64) {
         player.dup_posrot_refund_credit = true;
     }
 
-    if has_pending || had_billed {
+    if has_pending || had_billed || had_deferred_hover {
         player.saw_movement_this_tick = false;
         player.pending_post_action_ms = None;
     }
@@ -1073,7 +1084,9 @@ pub fn check_noslow_protocol(
 
     if player.using_item
         && player.sprinting
+        && now_ms > player.food_eat_grace_until_ms
         && use_duration_ms >= NOSLOW_MIN_USE_MS
+        && player.use_pulse_move_ticks >= 3
         && !underwater_113_swim
         && !consumable_finish_grace
     {
@@ -1110,7 +1123,11 @@ pub fn check_noslow_sprint_start(
     now_ms: u64,
     underwater_113_swim: bool,
 ) -> Option<ProtocolFinding> {
+    if !protocol_cancels_sprint_on_item_use(player.protocol_version) {
+        return None;
+    }
     if !player.using_item
+        || now_ms <= player.food_eat_grace_until_ms
         || player.exempt
         || player.exempt_ticks > 0
         || player.timer_stall_grace_ticks > 0
@@ -1126,7 +1143,7 @@ pub fn check_noslow_sprint_start(
     }
 
     let use_dur = now_ms.saturating_sub(player.using_item_since_ms);
-    if use_dur < NOSLOW_SPRINT_START_MIN_USE_MS {
+    if use_dur < NOSLOW_SPRINT_START_MIN_USE_MS || player.use_pulse_move_ticks < 2 {
         return None;
     }
 
@@ -1178,6 +1195,7 @@ pub fn check_noslow_packet_cycle_on_release(
         return None;
     }
     if !player.using_item
+        || now_ms <= player.food_eat_grace_until_ms
         || player.exempt
         || player.exempt_ticks > 0
         || player.timer_stall_grace_ticks > 0
@@ -1758,18 +1776,23 @@ mod tests {
             assert!(check_post_packet(&mut p_modern, move_ts + 2, 766, "UseEntity").is_none());
         }
 
-        // 2. NoSlow-SprintUse: < 150ms grace does NOT flag; >= 150ms sustained flags Speed
-        //    and uses `noslow_proto_buffer` without modifying `noslow_buffer`.
+        // 2. NoSlow-SprintUse: < 150ms grace and < 3 move ticks (single-tick TCP stall) do NOT flag;
+        //    >= 150ms sustained with >= 3 move ticks flags Speed and uses `noslow_proto_buffer`
+        //    without modifying `noslow_buffer`.
         let mut ns = make_player(47);
         ns.using_item = true;
         ns.sprinting = true;
         ns.using_item_since_ms = 10_000;
+        // Single-tick TCP stall (0 move ticks even after 300ms) -> 0 FP!
+        assert!(check_noslow_protocol(&mut ns, 10_300).is_none());
+        assert_eq!(ns.noslow_proto_buffer, 0.0);
         // Within 150ms transition window -> 0 FP
+        ns.use_pulse_move_ticks = 3;
         assert!(check_noslow_protocol(&mut ns, 10_050).is_none());
         assert!(check_noslow_protocol(&mut ns, 10_100).is_none());
         assert!(check_noslow_protocol(&mut ns, 10_149).is_none());
 
-        // Past 150ms -> 3 ticks triggers NoSlow-SprintUse
+        // Past 150ms with >= 3 move ticks -> 3 ticks triggers NoSlow-SprintUse
         assert!(check_noslow_protocol(&mut ns, 10_150).is_none());
         assert!(check_noslow_protocol(&mut ns, 10_200).is_none());
         let f_ns = check_noslow_protocol(&mut ns, 10_250)
@@ -2463,6 +2486,7 @@ mod tests {
         eat.sprinting = true;
         eat.last_using_item_is_consumable = true;
         eat.using_item_since_ms = 10_000;
+        eat.use_pulse_move_ticks = 4;
         for offset in [1370u64, 1420, 1470, 1520, 1570, 1620] {
             assert!(
                 check_noslow_protocol(&mut eat, 10_000 + offset).is_none(),
@@ -2486,6 +2510,7 @@ mod tests {
             swim.sprinting = true;
             swim.pred_was_in_water = true;
             swim.using_item_since_ms = 20_000;
+            swim.use_pulse_move_ticks = 4;
             for i in 0..8u64 {
                 assert!(
                     check_noslow_protocol(&mut swim, 20_200 + i * 50).is_none(),
@@ -2501,6 +2526,7 @@ mod tests {
         old_water.sprinting = true;
         old_water.pred_was_in_water = true;
         old_water.using_item_since_ms = 20_000;
+        old_water.use_pulse_move_ticks = 4;
         assert!(check_noslow_protocol(&mut old_water, 20_200).is_none());
         assert!(check_noslow_protocol(&mut old_water, 20_250).is_none());
         assert!(
@@ -2650,11 +2676,13 @@ mod tests {
 
     #[test]
     fn noslow_sprint_start_and_packet_cycle_short_window_detection() {
-        // 1. NoSlow-SprintStart exemptions (<50ms, underwater 1.13+, Creative, stall grace,
-        //    exempt_ticks, and Consumable finish >= 1500ms) -> 0 FP!
-        let mut p = make_player(765);
+        // 1. NoSlow-SprintStart exemptions (<50ms, <2 move ticks, underwater 1.13+, Creative,
+        //    stall grace, exempt_ticks, food-threshold grace, and Consumable finish >= 1500ms) -> 0 FP!
+        //    Tested on 1.21.4 (769), where vanilla strictly cancels sprint on item use.
+        let mut p = make_player(769);
         p.using_item = true;
         p.using_item_since_ms = 10_000;
+        p.use_pulse_move_ticks = 2;
         p.last_use_kind = ItemUseKind::Consumable;
 
         // Default exempt_ticks == 5 must exempt.
@@ -2664,6 +2692,14 @@ mod tests {
         p.exempt_ticks = 0;
         // < 50ms boundary must exempt.
         assert!(check_noslow_sprint_start(&mut p, 10_049, false).is_none());
+        // < 2 movement ticks (e.g. TCP stall before 2 movement ticks) must exempt.
+        p.use_pulse_move_ticks = 1;
+        assert!(check_noslow_sprint_start(&mut p, 10_200, false).is_none());
+        p.use_pulse_move_ticks = 2;
+        // Food-threshold eat grace must exempt.
+        p.food_eat_grace_until_ms = 10_300;
+        assert!(check_noslow_sprint_start(&mut p, 10_200, false).is_none());
+        p.food_eat_grace_until_ms = 0;
         // Underwater 1.13+ swim must exempt.
         assert!(check_noslow_sprint_start(&mut p, 10_200, true).is_none());
         // Timer stall grace must exempt.
@@ -2678,8 +2714,8 @@ mod tests {
         assert!(check_noslow_sprint_start(&mut p, 11_500, false).is_none());
         assert_eq!(p.noslow_cycle_buffer, 0.0);
 
-        // 2. Repeated StartSprinting while using item (>= 50ms) flags Speed (NoSlow-SprintStart)
-        //    on the 2nd attempt and drains buffer to 1.0!
+        // 2. Repeated StartSprinting while using item (>= 50ms, >= 2 move ticks) flags Speed
+        //    (NoSlow-SprintStart) on the 2nd attempt and drains buffer to 1.0!
         assert!(check_noslow_sprint_start(&mut p, 10_080, false).is_none());
         assert!((p.noslow_cycle_buffer - 1.0).abs() < 1e-9);
         let f_start = check_noslow_sprint_start(&mut p, 10_130, false)
@@ -2823,8 +2859,8 @@ mod tests {
     #[test]
     fn noslow_mc_152728_and_25w04a_protocol_gating() {
         // 1. MC-152728 (1.14–1.21.3: 477..=768) & 25w04a revert (1.21.5+: >= 770):
-        //    unmodified vanilla clients keep sprinting=true while using an item -> 0 FP for
-        //    BOTH NoSlow-SprintUse and NoSlow-PacketCycle, while NoSlow-SprintStart stays active.
+        //    unmodified vanilla clients keep/re-engage sprinting while using an item -> 0 FP for
+        //    ALL THREE protocol NoSlow checks (SprintUse, PacketCycle, AND SprintStart)!
         for proto in [477, 765, 768, 770, 779] {
             assert!(!protocol_cancels_sprint_on_item_use(proto));
 
@@ -2832,6 +2868,7 @@ mod tests {
             eat.using_item = true;
             eat.sprinting = true;
             eat.using_item_since_ms = 10_000;
+            eat.use_pulse_move_ticks = 4;
             for i in 0..8u64 {
                 assert!(
                     check_noslow_protocol(&mut eat, 10_200 + i * 50).is_none(),
@@ -2856,20 +2893,23 @@ mod tests {
             }
             assert_eq!(pulse.noslow_cycle_buffer, 0.0);
 
-            // Active StartSprinting during item use STILL flags NoSlow-SprintStart on ALL versions.
+            // MC-152728 / 25w04a versions MUST also gate NoSlow-SprintStart (0 FP)!
             let mut ss = make_player(proto);
             ss.exempt_ticks = 0;
             ss.using_item = true;
             ss.using_item_since_ms = 30_000;
-            assert!(check_noslow_sprint_start(&mut ss, 30_100, false).is_none());
-            let f_ss = check_noslow_sprint_start(&mut ss, 30_150, false)
-                .expect("NoSlow-SprintStart must remain active on all versions");
-            assert_eq!(f_ss.check, CheckType::Speed);
-            assert!(f_ss.detail_en.contains("NoSlow-SprintStart"));
+            ss.use_pulse_move_ticks = 3;
+            for i in 0..6u64 {
+                assert!(
+                    check_noslow_sprint_start(&mut ss, 30_100 + i * 50, false).is_none(),
+                    "proto={proto} must gate NoSlow-SprintStart under MC-152728/25w04a"
+                );
+            }
+            assert_eq!(ss.noslow_cycle_buffer, 0.0);
         }
 
         // 2. Pre-1.14 (1.8.9 = 47, 1.13 = 393) & 1.21.4 (769) where vanilla strictly cancels
-        //    sprint on item use -> STILL flag BOTH NoSlow-SprintUse and NoSlow-PacketCycle!
+        //    sprint on item use -> STILL flag SprintUse, SprintStart, and PacketCycle!
         for proto in [47, 393, 769] {
             assert!(protocol_cancels_sprint_on_item_use(proto));
 
@@ -2877,12 +2917,24 @@ mod tests {
             eat.using_item = true;
             eat.sprinting = true;
             eat.using_item_since_ms = 10_000;
+            eat.use_pulse_move_ticks = 4;
             assert!(check_noslow_protocol(&mut eat, 10_200).is_none());
             assert!(check_noslow_protocol(&mut eat, 10_250).is_none());
             let f_use = check_noslow_protocol(&mut eat, 10_300)
                 .expect("sprint-cancelling protocol must still flag NoSlow-SprintUse");
             assert_eq!(f_use.check, CheckType::Speed);
             assert!(f_use.detail_en.contains("NoSlow-SprintUse"));
+
+            let mut ss = make_player(proto);
+            ss.exempt_ticks = 0;
+            ss.using_item = true;
+            ss.using_item_since_ms = 30_000;
+            ss.use_pulse_move_ticks = 2;
+            assert!(check_noslow_sprint_start(&mut ss, 30_100, false).is_none());
+            let f_ss = check_noslow_sprint_start(&mut ss, 30_150, false)
+                .expect("sprint-cancelling protocol must still flag NoSlow-SprintStart");
+            assert_eq!(f_ss.check, CheckType::Speed);
+            assert!(f_ss.detail_en.contains("NoSlow-SprintStart"));
 
             let mut pulse = make_player(proto);
             pulse.exempt_ticks = 0;

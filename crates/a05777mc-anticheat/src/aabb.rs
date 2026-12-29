@@ -498,6 +498,7 @@ impl Aabb {
 
 /// Protocol version threshold for Minecraft `1.14+` horizontal sweep ordering and step-down math.
 const PROTOCOL_1_14: i32 = 477;
+const PROTOCOL_1_20_5: i32 = 766;
 
 /// Outcome of resolving an entity's 3D swept AABB displacement against static collision boxes
 /// (clean-room port of vanilla `Entity::moveEntity` / `Entity::collide`).
@@ -663,6 +664,52 @@ pub fn resolve_entity_collision_versioned(
             }
         }
 
+        // Candidate C (`1.20.5+`, protocol >= 766): vanilla `Entity::collectCandidateStepUpHeights`
+        // tests each distinct collider top height `b.max_y - start_aabb.min_y` in `(0, step_height]`
+        // (ascending, zero heap allocation) so a tight ceiling over a neighbor never prevents
+        // stepping onto an exact lower partial height (e.g. `0.5` slab under a `2.3` overhang).
+        if protocol >= PROTOCOL_1_20_5 {
+            let mut heights = [0.0_f64; 16];
+            let mut h_len = 0usize;
+            for b in boxes {
+                let h = b.max_y - start_aabb.min_y;
+                if h > 1.0e-7 && h <= step_height + 1.0e-7 {
+                    let h_clamped = h.min(step_height);
+                    let dup = heights[..h_len]
+                        .iter()
+                        .any(|&existing| (existing - h_clamped).abs() <= 1.0e-7);
+                    if !dup && h_len < heights.len() {
+                        heights[h_len] = h_clamped;
+                        h_len += 1;
+                    }
+                }
+            }
+            heights[..h_len].sort_by(|a, b| a.total_cmp(b));
+            for &cand_h in &heights[..h_len] {
+                let cand_up = sweep_y(&start_aabb, cand_h, boxes);
+                if (cand_up - local_up).abs() <= 1.0e-7
+                    || (cand_up - expanded_up).abs() <= 1.0e-7
+                {
+                    continue;
+                }
+                let (c_dx, c_dz, c_aabb) = sweep_horizontal(
+                    start_aabb.offset(0.0, cand_up, 0.0),
+                    orig_dx,
+                    orig_dz,
+                    z_first,
+                    boxes,
+                );
+                let c_horiz_sq = c_dx * c_dx + c_dz * c_dz;
+                if c_horiz_sq > best_horiz_sq {
+                    best_dx = c_dx;
+                    best_dz = c_dz;
+                    best_aabb = c_aabb;
+                    best_up = cand_up;
+                    best_horiz_sq = c_horiz_sq;
+                }
+            }
+        }
+
         if best_horiz_sq > normal_horiz_sq {
             let down_target = if is_114_plus {
                 -best_up + orig_dy
@@ -689,7 +736,7 @@ pub fn resolve_entity_collision_versioned(
     let collided_z = orig_dz != dz;
     let collided_horizontally = collided_x || collided_z;
     let collided_y = orig_dy != dy || stepped_hit_ground;
-    let collided_ground = (orig_dy != dy && orig_dy < 0.0) || stepped_hit_ground;
+    let collided_ground = (orig_dy != dy && orig_dy < 0.0) || (stepped_hit_ground && orig_dy < 0.0);
     let collided_ceiling = orig_dy > 0.0 && dy < orig_dy;
 
     CollisionResult {
@@ -1134,15 +1181,33 @@ mod tests {
         assert!(r_half.collided_ground);
         assert!(!r_half.collided_ceiling);
 
-        // 2. Exact 0.6-block max step-up (with orig_dy = 0.0, was_on_ground = true)
+        // 2. Exact 0.6-block max step-up (with normal ground gravity orig_dy = -0.0784 -> collided_ground = true,
+        //    and with orig_dy = 0.0 / jump orig_dy = +0.42 -> collided_ground = false per vanilla `collidedY && orig_dy < 0`).
         let slab_max = Aabb::new(1.0, 0.0, -2.0, 2.0, 0.6, 2.0);
         let r_max =
-            resolve_entity_collision(player, 0.25, 0.0, 0.0, 0.6, true, &[floor, slab_max]);
+            resolve_entity_collision(player, 0.25, -0.0784, 0.0, 0.6, true, &[floor, slab_max]);
         assert!(r_max.stepped);
         assert!((r_max.dx - 0.25).abs() < 1e-12);
         assert!((r_max.dy - 0.6).abs() < 1e-12);
         assert!((r_max.final_aabb.min_y - 0.6).abs() < 1e-12);
         assert!(r_max.collided_ground);
+
+        let r_step_jump = resolve_entity_collision_versioned(
+            player,
+            0.25,
+            0.42,
+            0.0,
+            0.6,
+            true,
+            &[floor, slab_max],
+            765,
+        );
+        assert!(r_step_jump.stepped);
+        assert!(r_step_jump.collided_y);
+        assert!(
+            !r_step_jump.collided_ground,
+            "upward step-jump (orig_dy=+0.42 > 0) must NOT set collided_ground"
+        );
 
         // 3. 0.61-block ledge and 1.0-block wall: blocked, no step
         let ledge_too_tall = Aabb::new(1.0, 0.0, -2.0, 2.0, 0.61, 2.0);
@@ -1346,5 +1411,48 @@ mod tests {
         assert_eq!(cube.ray_distance((0.5, 0.5, -2.0), (0.0, 0.0, 1.0), f64::INFINITY), None);
         let inverted = Aabb::new(2.0, 0.0, 0.0, 1.0, 1.0, 1.0);
         assert_eq!(inverted.ray_hit_face((0.0, 0.5, 0.5), (1.0, 0.0, 0.0), 10.0), None);
+    }
+
+    #[test]
+    fn step_jump_collided_ground_false_and_1_20_5_candidate_step_heights() {
+        // 1. Step-jump (`orig_dy = +0.42 > 0`) onto a 0.5-block slab must NEVER set
+        //    `collided_ground = true` (fixes false air-jump/Fly next tick!).
+        let floor = Aabb::new(-2.0, 63.0, -2.0, 4.0, 64.0, 2.0);
+        let slab = Aabb::new(1.0, 64.0, -2.0, 3.0, 64.5, 2.0);
+        let start = Aabb::from_player_location(&Location::new(0.65, 64.0, 0.5, 0.0, 0.0, true));
+        for proto in [47, 765, 766, 769] {
+            let res = resolve_entity_collision_versioned(
+                start,
+                0.35,
+                0.42,
+                0.0,
+                0.6,
+                true,
+                &[floor, slab],
+                proto,
+            );
+            assert!(
+                !res.collided_ground,
+                "proto={proto} upward step-jump (orig_dy=+0.42) must keep collided_ground=false"
+            );
+        }
+
+        // 2. 1.20.5+ (`protocol >= 766`) `collectCandidateStepUpHeights` steps cleanly onto a
+        //    0.5-slab under a 2.35-high ceiling where a naive +0.6 probe would hit the ceiling!
+        let ceiling = Aabb::new(0.0, 66.35, -2.0, 3.0, 67.35, 2.0);
+        let r_1205 = resolve_entity_collision_versioned(
+            start,
+            0.35,
+            -0.0784,
+            0.0,
+            0.6,
+            true,
+            &[floor, slab, ceiling],
+            766,
+        );
+        assert!(r_1205.stepped, "1.20.5+ candidate height 0.5 must step up under low ceiling");
+        assert!((r_1205.dy - 0.5).abs() < 1e-9);
+        assert!(r_1205.dx > 0.30);
+        assert!(r_1205.collided_ground);
     }
 }

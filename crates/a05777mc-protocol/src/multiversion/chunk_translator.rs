@@ -17,7 +17,7 @@ use crate::multiversion::nbt_text::{
 use crate::multiversion::version::ProtocolVersion;
 use crate::packets::WireBlockEntity;
 use crate::varint::{PacketReader, PacketWriter};
-use a05777mc_types::{BlockState, ChatComponent, Dimension};
+use a05777mc_types::{BlockPos, BlockState, ChatComponent, Dimension};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -259,8 +259,50 @@ pub fn translate_chunk_data_with_block_entities(
     raw_1_8_9_data: &[u8],
     extra_block_entities: &[WireBlockEntity],
 ) -> Result<Vec<u8>, ProtocolError> {
+    translate_chunk_data_with_neighbors(
+        version,
+        dimension,
+        has_sky_light,
+        chunk_x,
+        chunk_z,
+        ground_up_continuous,
+        primary_bit_mask,
+        raw_1_8_9_data,
+        extra_block_entities,
+        |_| None,
+    )
+}
+
+/// Translates a canonical 1.8.9 `ChunkData` payload paired with parsed `.mca`/runtime
+/// [`WireBlockEntity`] entries AND an optional cross-chunk neighbor lookup `get_external_block`
+/// into the target `version`'s chunk wire format.
+///
+/// For `1.13+` (`>= 393`), `get_external_block` is invoked **only** when a neighbor-dependent
+/// block on a chunk seam (`x ∈ {0, 15}` or `z ∈ {0, 15}`) inspects a cardinal neighbor outside
+/// `0..16`, receiving that neighbor's world-space [`BlockPos`] in the adjacent chunk. Returning
+/// `None` treats an unloaded adjacent chunk as absent/air.
+///
+/// Existing single-chunk callers (`translate_chunk_data*`) pass `|_| None`, which monomorphizes
+/// away all cross-chunk lookup overhead.
+#[allow(clippy::too_many_arguments)]
+pub fn translate_chunk_data_with_neighbors<F>(
+    version: ProtocolVersion,
+    dimension: Dimension,
+    has_sky_light: bool,
+    chunk_x: i32,
+    chunk_z: i32,
+    ground_up_continuous: bool,
+    primary_bit_mask: u16,
+    raw_1_8_9_data: &[u8],
+    extra_block_entities: &[WireBlockEntity],
+    get_external_block: F,
+) -> Result<Vec<u8>, ProtocolError>
+where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
     // Fast-path for canonical empty void chunks (primary_bit_mask == 0, uniform plains biomes, no BEs):
     // skips all parsing/heightmap/BE/section work and copies the static OnceLock suffix directly.
+    // All-air chunks never contain neighbor-dependent blocks so external neighbors cannot change output.
     if primary_bit_mask == 0
         && ground_up_continuous
         && extra_block_entities.is_empty()
@@ -275,7 +317,7 @@ pub fn translate_chunk_data_with_block_entities(
         ));
     }
 
-    translate_chunk_data_uncached(
+    translate_chunk_data_uncached_with_neighbors(
         version,
         dimension,
         has_sky_light,
@@ -285,6 +327,7 @@ pub fn translate_chunk_data_with_block_entities(
         primary_bit_mask,
         raw_1_8_9_data,
         extra_block_entities,
+        &get_external_block,
     )
 }
 
@@ -300,6 +343,36 @@ fn translate_chunk_data_uncached(
     raw_1_8_9_data: &[u8],
     extra_block_entities: &[WireBlockEntity],
 ) -> Result<Vec<u8>, ProtocolError> {
+    translate_chunk_data_uncached_with_neighbors(
+        version,
+        dimension,
+        has_sky_light,
+        chunk_x,
+        chunk_z,
+        ground_up_continuous,
+        primary_bit_mask,
+        raw_1_8_9_data,
+        extra_block_entities,
+        &|_| None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_chunk_data_uncached_with_neighbors<F>(
+    version: ProtocolVersion,
+    dimension: Dimension,
+    has_sky_light: bool,
+    chunk_x: i32,
+    chunk_z: i32,
+    ground_up_continuous: bool,
+    primary_bit_mask: u16,
+    raw_1_8_9_data: &[u8],
+    extra_block_entities: &[WireBlockEntity],
+    get_external_block: &F,
+) -> Result<Vec<u8>, ProtocolError>
+where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
     if version.is_native_1_8_9() {
         if ground_up_continuous && primary_bit_mask == 0 && !raw_1_8_9_data.is_empty() {
             // 1.8.9 treats primary_bit_mask == 0 as chunk unload; synthesize an empty air section 0.
@@ -442,6 +515,7 @@ fn translate_chunk_data_uncached(
             version,
             extra_block_entities,
             &block_overrides,
+            get_external_block,
         )
     } else if version.protocol < 757 {
         encode_1_14_to_1_17(
@@ -454,6 +528,7 @@ fn translate_chunk_data_uncached(
             version,
             extra_block_entities,
             &block_overrides,
+            get_external_block,
         )
     } else {
         encode_1_18_plus(
@@ -466,12 +541,13 @@ fn translate_chunk_data_uncached(
             version,
             extra_block_entities,
             &block_overrides,
+            get_external_block,
         )
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_1_9_to_1_13(
+fn encode_1_9_to_1_13<F>(
     chunk_x: i32,
     chunk_z: i32,
     ground_up_continuous: bool,
@@ -482,7 +558,11 @@ fn encode_1_9_to_1_13(
     version: ProtocolVersion,
     extra_block_entities: &[WireBlockEntity],
     block_overrides: &ChunkBlockOverrides,
-) -> Result<Vec<u8>, ProtocolError> {
+    get_external_block: &F,
+) -> Result<Vec<u8>, ProtocolError>
+where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
     let present_count = primary_bit_mask.count_ones() as usize;
     let light_per_sec = if has_sky_light { 4096 } else { 2048 };
     let biome_est = if ground_up_continuous {
@@ -514,6 +594,7 @@ fn encode_1_9_to_1_13(
                 sec,
                 version,
                 block_overrides,
+                get_external_block,
                 &mut wire_ids,
             );
             write_paletted_blocks(
@@ -575,7 +656,7 @@ fn encode_1_9_to_1_13(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_1_14_to_1_17(
+fn encode_1_14_to_1_17<F>(
     chunk_x: i32,
     chunk_z: i32,
     full_chunk: bool,
@@ -585,7 +666,11 @@ fn encode_1_14_to_1_17(
     version: ProtocolVersion,
     extra_block_entities: &[WireBlockEntity],
     block_overrides: &ChunkBlockOverrides,
-) -> Result<Vec<u8>, ProtocolError> {
+    get_external_block: &F,
+) -> Result<Vec<u8>, ProtocolError>
+where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
     let spanning_longs = version.protocol < 735;
     let heightmap_longs = compute_motion_blocking_heightmap(sections, 0, spanning_longs);
     let heightmaps_nbt = encode_heightmaps_nbt(false, &heightmap_longs);
@@ -612,6 +697,7 @@ fn encode_1_14_to_1_17(
                 sec,
                 version,
                 block_overrides,
+                get_external_block,
                 &mut wire_ids,
             );
             write_paletted_blocks(
@@ -1044,7 +1130,7 @@ fn encode_update_light_uncached(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_1_18_plus(
+fn encode_1_18_plus<F>(
     chunk_x: i32,
     chunk_z: i32,
     dimension: Dimension,
@@ -1054,7 +1140,11 @@ fn encode_1_18_plus(
     version: ProtocolVersion,
     extra_block_entities: &[WireBlockEntity],
     block_overrides: &ChunkBlockOverrides,
-) -> Result<Vec<u8>, ProtocolError> {
+    get_external_block: &F,
+) -> Result<Vec<u8>, ProtocolError>
+where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
     let (bottom_empty, top_empty, y_offset) = match dimension {
         Dimension::Overworld => (BOTTOM_EMPTY_SECTIONS, TOP_EMPTY_SECTIONS, 64i32),
         Dimension::Nether | Dimension::End => (0usize, 0usize, 0i32),
@@ -1123,6 +1213,7 @@ fn encode_1_18_plus(
                     sec,
                     version,
                     block_overrides,
+                    get_external_block,
                     &mut wire_ids,
                 );
                 write_modern_paletted_container(
@@ -1752,10 +1843,30 @@ fn compute_motion_blocking_heightmap(
         .collect()
 }
 
-/// Fast-path predicate: returns `true` only for 1.8.9 blocks whose modern `1.13+` block state
-/// depends on neighboring blocks within the chunk.
+/// Returns `true` if a 1.8.9 `block_id` can have a neighbor-dependent `1.13+` (`>= 393`) block
+/// state (doors, fences, iron bars, glass panes, cobblestone walls, chests/trapped chests,
+/// stairs, fence gates, snowy grass/podzol/mycelium, vines, fire, redstone wire, tripwire,
+/// double-plant upper halves).
+///
+/// Use this to determine which adjacent blocks around a block edit should receive a refreshed
+/// `BlockChange` on `1.13+` clients. For an exact metadata-aware predicate that skips non-podzol
+/// dirt (`3:0..1`) and lower double-plant halves (`175:0..7`), see
+/// [`block_state_needs_neighbor_state_1_13`].
 #[inline]
-const fn is_neighbor_dependent_1_8(state: BlockState) -> bool {
+pub const fn block_needs_neighbor_state_1_13(block_id: u16) -> bool {
+    blocks::is_door(block_id)
+        || blocks::is_horizontal_connectable(block_id)
+        || blocks::is_wall(block_id)
+        || blocks::is_chest(block_id)
+        || blocks::is_stairs(block_id)
+        || blocks::is_fence_gate(block_id)
+        || matches!(block_id, 2 | 3 | 51 | 55 | 106 | 110 | 132 | 175)
+}
+
+/// Fast-path predicate: returns `true` only for 1.8.9 [`BlockState`]s whose modern `1.13+`
+/// (`>= 393`) wire block state depends on neighboring blocks.
+#[inline]
+pub const fn block_state_needs_neighbor_state_1_13(state: BlockState) -> bool {
     let id = state.block_id();
     blocks::is_door(id)
         || blocks::is_horizontal_connectable(id)
@@ -1791,11 +1902,12 @@ impl ChunkBlockOverrides {
 }
 
 /// Translates all 4096 block states in `sec` (at vertical section `sec_y`) into `wire_ids`,
-/// performing neighbor-connection and block-entity state resolution (potted plants, colored beds,
-/// colored banners, and skull types/rotations) for `1.13+` (`>= 393`) while keeping non-connected
-/// blocks on the O(1) direct table lookup path.
+/// performing neighbor-connection (including cross-chunk seam lookups via `get_external_block`)
+/// and block-entity state resolution (potted plants, colored beds, colored banners, and skull
+/// types/rotations) for `1.13+` (`>= 393`) while keeping non-connected blocks on the O(1) direct
+/// table lookup path.
 #[allow(clippy::too_many_arguments)]
-fn translate_section_blocks_into(
+fn translate_section_blocks_into<F>(
     sections: &[Option<ParsedSection<'_>>; 16],
     chunk_x: i32,
     chunk_z: i32,
@@ -1803,8 +1915,11 @@ fn translate_section_blocks_into(
     sec: &ParsedSection<'_>,
     version: ProtocolVersion,
     overrides: &ChunkBlockOverrides,
+    get_external_block: &F,
     wire_ids: &mut Vec<i32>,
-) {
+) where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
     wire_ids.clear();
     if wire_ids.capacity() < 4096 {
         wire_ids.reserve(4096 - wire_ids.len());
@@ -1875,37 +1990,52 @@ fn translate_section_blocks_into(
                 }
             }
         }
-        if !is_neighbor_dependent_1_8(st) {
+        if !block_state_needs_neighbor_state_1_13(st) {
             wire_ids.push(translate_block_state(st, version));
         } else {
             let x = (idx & 0x0F) as i32;
             let z = ((idx >> 4) & 0x0F) as i32;
             let wy = base_y + ((idx >> 8) as i32);
-            wire_ids.push(resolve_neighbor_block_state(sections, x, wy, z, st, version));
+            wire_ids.push(resolve_neighbor_block_state_with(
+                st,
+                version,
+                |dx, dy, dz| {
+                    let nx = x + dx;
+                    let ny = wy + dy;
+                    let nz = z + dz;
+                    if !(0..256).contains(&ny) {
+                        return None;
+                    }
+                    if (0..16).contains(&nx) && (0..16).contains(&nz) {
+                        let n_sec_y = (ny >> 4) as usize;
+                        let ly = (ny & 15) as usize;
+                        let nidx = (ly << 8) | ((nz as usize) << 4) | (nx as usize);
+                        Some(
+                            sections[n_sec_y]
+                                .as_ref()
+                                .map_or(BlockState::AIR, |s| s.states.get(nidx)),
+                        )
+                    } else {
+                        get_external_block(BlockPos::new(
+                            base_x.wrapping_add(nx),
+                            ny,
+                            base_z.wrapping_add(nz),
+                        ))
+                    }
+                },
+            ));
         }
     }
 }
 
-#[inline]
-fn block_at(
-    sections: &[Option<ParsedSection<'_>>; 16],
-    x: i32,
-    wy: i32,
-    z: i32,
-) -> Option<BlockState> {
-    if !(0..16).contains(&x) || !(0..256).contains(&wy) || !(0..16).contains(&z) {
-        return None;
-    }
-    let sec_y = (wy >> 4) as usize;
-    let ly = (wy & 15) as usize;
-    let idx = (ly << 8) | ((z as usize) << 4) | (x as usize);
-    Some(
-        sections[sec_y]
-            .as_ref()
-            .map_or(BlockState::AIR, |s| s.states.get(idx)),
-    )
-}
-
+/// Returns `true` if `block_id` is a full opaque light-blocking cube in 1.8.9 (used for skylight
+/// propagation, fire attachment, redstone wire conduction, and as the base set for
+/// [`is_connector_cube_1_13`]).
+///
+/// Includes `SOUL_SAND (88)` and `GLOWSTONE (89)` and excludes non-opaque / exception cubes
+/// (`LEAVES 18/161`, `GLASS 20`, `STAINED_GLASS 95`, `MOB_SPAWNER 52`, `ICE 79`,
+/// `PUMPKIN 86`, `LIT_PUMPKIN 91`, `MELON_BLOCK 103`, `BEACON 138`, `SLIME 165`, `BARRIER 166`)
+/// and stateful `PISTON`/`STICKY_PISTON (29, 33)`.
 #[inline]
 const fn is_full_opaque_cube_1_8(block_id: u16) -> bool {
     matches!(
@@ -1944,6 +2074,28 @@ const fn is_full_opaque_cube_1_8(block_id: u16) -> bool {
     )
 }
 
+/// Returns `true` if `state` is a full-face solid cube that fences, cobblestone walls, iron bars,
+/// and glass panes connect to on `1.13+` (`protocol >= 393`, matching vanilla
+/// `BlockState.isFaceSturdy` && `!Block.isExceptionForConnection` / `!cannotConnect`).
+///
+/// Unified 1:1 with `a05777mc-anticheat::collision::is_opaque_connector_cube` for `1.13+`:
+/// - Includes every full opaque cube in [`is_full_opaque_cube_1_8`] (including `SOUL_SAND (88)`,
+///   `GLOWSTONE (89)`, `PACKED_ICE (174)`, and double slabs `43`, `125`, `181`).
+/// - Includes `SLIME (165)` (full sturdy side faces on `1.13+`; non-opaque in `1.8.9`).
+/// - Includes retracted `STICKY_PISTON (29)` and `PISTON (33)` (`(state.metadata() & 0x08) == 0`);
+///   extended pistons (`(state.metadata() & 0x08) != 0`) return `false`.
+/// - Excludes `MOB_SPAWNER (52)`, `LEAVES (18, 161)`, `GLASS (20)`, `STAINED_GLASS (95)` (panes
+///   and iron bars connect to glass explicitly), `ICE (79)`, `PUMPKIN (86)`, `LIT_PUMPKIN (91)`,
+///   `MELON_BLOCK (103)`, `BEACON (138)`, `BARRIER (166)`, and all partial/non-solid blocks.
+#[inline]
+pub const fn is_connector_cube_1_13(state: BlockState) -> bool {
+    let id = state.block_id();
+    if matches!(id, 29 | 33) {
+        return (state.metadata() & 0x08) == 0;
+    }
+    id == 165 || is_full_opaque_cube_1_8(id)
+}
+
 #[inline]
 const fn fence_gate_connects_along_axis(gate_meta: u8, axis_ns: bool) -> bool {
     // 1.8.9 fence gate facing: 0=South, 2=North -> spans E-W (connects E/W);
@@ -1955,23 +2107,23 @@ const fn fence_gate_connects_along_axis(gate_meta: u8, axis_ns: bool) -> bool {
 const fn horizontal_block_connects_to(self_id: u16, neighbor: BlockState, axis_ns: bool) -> bool {
     let nid = neighbor.block_id();
     match self_id {
-        // Wooden fences connect to wooden fences, perpendicular fence gates, and full solid blocks
+        // Wooden fences connect to wooden fences, perpendicular fence gates, and 1.13+ connector cubes
         85 | 188..=192 => {
             matches!(nid, 85 | 188..=192)
                 || (blocks::is_fence_gate(nid)
                     && fence_gate_connects_along_axis(neighbor.metadata(), axis_ns))
-                || is_full_opaque_cube_1_8(nid)
+                || is_connector_cube_1_13(neighbor)
         }
-        // Nether brick fence connects to nether brick fence, perpendicular fence gates, and full solid blocks
+        // Nether brick fence connects to nether brick fence, perpendicular fence gates, and 1.13+ connector cubes
         113 => {
             nid == 113
                 || (blocks::is_fence_gate(nid)
                     && fence_gate_connects_along_axis(neighbor.metadata(), axis_ns))
-                || is_full_opaque_cube_1_8(nid)
+                || is_connector_cube_1_13(neighbor)
         }
-        // Iron bars, glass pane, stained glass panes connect to each other, glass/stained glass, walls, and full solid blocks
+        // Iron bars, glass pane, stained glass panes connect to each other, glass/stained glass, walls, and 1.13+ connector cubes
         101 | 102 | 160 => {
-            matches!(nid, 20 | 95 | 101 | 102 | 139 | 160) || is_full_opaque_cube_1_8(nid)
+            matches!(nid, 20 | 95 | 101 | 102 | 139 | 160) || is_connector_cube_1_13(neighbor)
         }
         _ => false,
     }
@@ -1983,7 +2135,7 @@ const fn wall_connects_to(neighbor: BlockState, axis_ns: bool) -> bool {
     matches!(nid, 101 | 102 | 139 | 160)
         || (blocks::is_fence_gate(nid)
             && fence_gate_connects_along_axis(neighbor.metadata(), axis_ns))
-        || is_full_opaque_cube_1_8(nid)
+        || is_connector_cube_1_13(neighbor)
 }
 
 #[inline]
@@ -2066,14 +2218,50 @@ const fn stair_facing_and_half_1_8(meta: u8) -> (HorizontalFacing, StairHalf) {
     (facing, half)
 }
 
-fn resolve_neighbor_block_state(
-    sections: &[Option<ParsedSection<'_>>; 16],
-    x: i32,
-    wy: i32,
-    z: i32,
+/// Translates a canonical 1.8.9 [`BlockState`] at world position `pos` into the target `version`'s
+/// exact wire block state ID, resolving `1.13+` (`>= 393`) neighbor-dependent properties via
+/// `get_neighbor`.
+///
+/// Uses the exact same neighbor-resolution logic as `ChunkData` translation so single `BlockChange`
+/// and `MultiBlockChange` packets never desync fence/wall/pane/bar connections, corner stairs,
+/// double chests, upper/lower door halves, fence gates (`in_wall`), snowy grass/podzol/mycelium,
+/// vines, double-plant upper halves, fire, redstone wire, or tripwire on `1.13–26.4.1+` clients.
+///
+/// For `< 393` (`1.8.9–1.12.2`) or non-neighbor-dependent blocks, returns
+/// [`translate_block_state`] directly without invoking `get_neighbor`.
+pub fn translate_block_state_with_neighbors<F>(
+    state: BlockState,
+    pos: BlockPos,
+    version: ProtocolVersion,
+    get_neighbor: F,
+) -> i32
+where
+    F: Fn(BlockPos) -> Option<BlockState>,
+{
+    if !version.uses_flattened_blocks() || !block_state_needs_neighbor_state_1_13(state) {
+        return translate_block_state(state, version);
+    }
+    resolve_neighbor_block_state_with(state, version, |dx, dy, dz| {
+        let ny = pos.y + dy;
+        if !(0..256).contains(&ny) {
+            return None;
+        }
+        get_neighbor(BlockPos::new(
+            pos.x.wrapping_add(dx),
+            ny,
+            pos.z.wrapping_add(dz),
+        ))
+    })
+}
+
+fn resolve_neighbor_block_state_with<F>(
     st: BlockState,
     version: ProtocolVersion,
-) -> i32 {
+    get_rel: F,
+) -> i32
+where
+    F: Fn(i32, i32, i32) -> Option<BlockState>,
+{
     let id = st.block_id();
     let meta = st.metadata();
 
@@ -2081,12 +2269,12 @@ fn resolve_neighbor_block_state(
     if blocks::is_door(id) {
         let is_upper = (meta & 0x08) != 0;
         let (lower_meta, upper_meta) = if is_upper {
-            let lower = block_at(sections, x, wy - 1, z)
+            let lower = get_rel(0, -1, 0)
                 .filter(|b| b.block_id() == id && (b.metadata() & 0x08) == 0)
                 .map_or(0x00, BlockState::metadata);
             (lower, meta)
         } else {
-            let upper = block_at(sections, x, wy + 1, z)
+            let upper = get_rel(0, 1, 0)
                 .filter(|b| b.block_id() == id && (b.metadata() & 0x08) != 0)
                 .map_or(0x08, BlockState::metadata);
             (meta, upper)
@@ -2099,14 +2287,10 @@ fn resolve_neighbor_block_state(
 
     // 2. Fences, iron bars, glass pane, stained glass panes
     if blocks::is_horizontal_connectable(id) {
-        let north = block_at(sections, x, wy, z - 1)
-            .is_some_and(|n| horizontal_block_connects_to(id, n, true));
-        let east = block_at(sections, x + 1, wy, z)
-            .is_some_and(|n| horizontal_block_connects_to(id, n, false));
-        let south = block_at(sections, x, wy, z + 1)
-            .is_some_and(|n| horizontal_block_connects_to(id, n, true));
-        let west = block_at(sections, x - 1, wy, z)
-            .is_some_and(|n| horizontal_block_connects_to(id, n, false));
+        let north = get_rel(0, 0, -1).is_some_and(|n| horizontal_block_connects_to(id, n, true));
+        let east = get_rel(1, 0, 0).is_some_and(|n| horizontal_block_connects_to(id, n, false));
+        let south = get_rel(0, 0, 1).is_some_and(|n| horizontal_block_connects_to(id, n, true));
+        let west = get_rel(-1, 0, 0).is_some_and(|n| horizontal_block_connects_to(id, n, false));
         if let Some(wire) =
             blocks::translate_connected_horizontal_block(st, north, east, south, west, version)
         {
@@ -2116,13 +2300,13 @@ fn resolve_neighbor_block_state(
 
     // 3. Cobblestone & mossy cobblestone walls (139)
     if blocks::is_wall(id) {
-        let conn_n = block_at(sections, x, wy, z - 1).is_some_and(|n| wall_connects_to(n, true));
-        let conn_e = block_at(sections, x + 1, wy, z).is_some_and(|n| wall_connects_to(n, false));
-        let conn_s = block_at(sections, x, wy, z + 1).is_some_and(|n| wall_connects_to(n, true));
-        let conn_w = block_at(sections, x - 1, wy, z).is_some_and(|n| wall_connects_to(n, false));
+        let conn_n = get_rel(0, 0, -1).is_some_and(|n| wall_connects_to(n, true));
+        let conn_e = get_rel(1, 0, 0).is_some_and(|n| wall_connects_to(n, false));
+        let conn_s = get_rel(0, 0, 1).is_some_and(|n| wall_connects_to(n, true));
+        let conn_w = get_rel(-1, 0, 0).is_some_and(|n| wall_connects_to(n, false));
 
-        let above = block_at(sections, x, wy + 1, z).unwrap_or(BlockState::AIR);
-        let above_solid = is_full_opaque_cube_1_8(above.block_id());
+        let above = get_rel(0, 1, 0).unwrap_or(BlockState::AIR);
+        let above_solid = is_connector_cube_1_13(above);
         let above_is_wall = blocks::is_wall(above.block_id());
 
         let side = |connected: bool, dx: i32, dz: i32, axis_ns: bool| -> WallSide {
@@ -2133,8 +2317,7 @@ fn resolve_neighbor_block_state(
                 return WallSide::Tall;
             }
             if above_is_wall
-                && block_at(sections, x + dx, wy + 1, z + dz)
-                    .is_some_and(|n| wall_connects_to(n, axis_ns))
+                && get_rel(dx, 1, dz).is_some_and(|n| wall_connects_to(n, axis_ns))
             {
                 return WallSide::Tall;
             }
@@ -2173,14 +2356,10 @@ fn resolve_neighbor_block_state(
                 | 176
                 | 188..=192
         ) || (above_is_wall && {
-            let an =
-                block_at(sections, x, wy + 1, z - 1).is_some_and(|n| wall_connects_to(n, true));
-            let ae =
-                block_at(sections, x + 1, wy + 1, z).is_some_and(|n| wall_connects_to(n, false));
-            let as_ =
-                block_at(sections, x, wy + 1, z + 1).is_some_and(|n| wall_connects_to(n, true));
-            let aw =
-                block_at(sections, x - 1, wy + 1, z).is_some_and(|n| wall_connects_to(n, false));
+            let an = get_rel(0, 1, -1).is_some_and(|n| wall_connects_to(n, true));
+            let ae = get_rel(1, 1, 0).is_some_and(|n| wall_connects_to(n, false));
+            let as_ = get_rel(0, 1, 1).is_some_and(|n| wall_connects_to(n, true));
+            let aw = get_rel(-1, 1, 0).is_some_and(|n| wall_connects_to(n, false));
             let above_straight = (an && as_ && !ae && !aw) || (ae && aw && !an && !as_);
             !above_straight
         });
@@ -2200,9 +2379,9 @@ fn resolve_neighbor_block_state(
         let matches_partner = |nb: Option<BlockState>| {
             nb.is_some_and(|b| b.block_id() == id && chest_facing_1_8(b.metadata()) == facing)
         };
-        let chest_type = if matches_partner(block_at(sections, x + cw_dx, wy, z + cw_dz)) {
+        let chest_type = if matches_partner(get_rel(cw_dx, 0, cw_dz)) {
             ChestType::Left
-        } else if matches_partner(block_at(sections, x + ccw_dx, wy, z + ccw_dz)) {
+        } else if matches_partner(get_rel(ccw_dx, 0, ccw_dz)) {
             ChestType::Right
         } else {
             ChestType::Single
@@ -2217,7 +2396,7 @@ fn resolve_neighbor_block_state(
         let (facing, half) = stair_facing_and_half_1_8(meta);
         let can_take_shape = |check_dir: HorizontalFacing| -> bool {
             let (dx, dz) = dir_offset(check_dir);
-            match block_at(sections, x + dx, wy, z + dz) {
+            match get_rel(dx, 0, dz) {
                 Some(nb) if blocks::is_stairs(nb.block_id()) => {
                     let (nf, nh) = stair_facing_and_half_1_8(nb.metadata());
                     nf != facing || nh != half
@@ -2228,7 +2407,7 @@ fn resolve_neighbor_block_state(
 
         let mut shape = StairShape::Straight;
         let (fdx, fdz) = dir_offset(facing);
-        if let Some(front) = block_at(sections, x + fdx, wy, z + fdz) {
+        if let Some(front) = get_rel(fdx, 0, fdz) {
             if blocks::is_stairs(front.block_id()) {
                 let (nf, nh) = stair_facing_and_half_1_8(front.metadata());
                 if nh == half && !dir_same_axis(nf, facing) && can_take_shape(dir_opposite(nf)) {
@@ -2242,7 +2421,7 @@ fn resolve_neighbor_block_state(
         }
         if shape == StairShape::Straight {
             let (bdx, bdz) = dir_offset(dir_opposite(facing));
-            if let Some(back) = block_at(sections, x + bdx, wy, z + bdz) {
+            if let Some(back) = get_rel(bdx, 0, bdz) {
                 if blocks::is_stairs(back.block_id()) {
                     let (nf, nh) = stair_facing_and_half_1_8(back.metadata());
                     if nh == half && !dir_same_axis(nf, facing) && can_take_shape(nf) {
@@ -2264,15 +2443,9 @@ fn resolve_neighbor_block_state(
     if blocks::is_fence_gate(id) {
         let axis_ns = (meta & 0x01) != 0;
         let (side1, side2) = if axis_ns {
-            (
-                block_at(sections, x, wy, z - 1),
-                block_at(sections, x, wy, z + 1),
-            )
+            (get_rel(0, 0, -1), get_rel(0, 0, 1))
         } else {
-            (
-                block_at(sections, x - 1, wy, z),
-                block_at(sections, x + 1, wy, z),
-            )
+            (get_rel(-1, 0, 0), get_rel(1, 0, 0))
         };
         let in_wall = side1.is_some_and(|b| blocks::is_wall(b.block_id()))
             || side2.is_some_and(|b| blocks::is_wall(b.block_id()));
@@ -2283,17 +2456,15 @@ fn resolve_neighbor_block_state(
 
     // 7. Snowy grass_block (2), podzol (3:2), mycelium (110)
     if id == 2 || id == 110 || (id == 3 && meta == 2) {
-        let snowy = block_at(sections, x, wy + 1, z)
-            .is_some_and(|above| matches!(above.block_id(), 78 | 80));
+        let snowy = get_rel(0, 1, 0).is_some_and(|above| matches!(above.block_id(), 78 | 80));
         if let Some(wire) = blocks::translate_connected_snowy(st, snowy, version) {
             return wire;
         }
     }
 
-    // 8. Vines (106): ceiling attachment (`up=true` when solid cube directly above)
+    // 8. Vines (106): ceiling attachment (`up=true` when full sturdy cube directly above)
     if id == 106 {
-        let up = block_at(sections, x, wy + 1, z)
-            .is_some_and(|above| is_full_opaque_cube_1_8(above.block_id()));
+        let up = get_rel(0, 1, 0).is_some_and(is_connector_cube_1_13);
         if let Some(wire) = blocks::translate_connected_vine(st, up, version) {
             return wire;
         }
@@ -2301,7 +2472,7 @@ fn resolve_neighbor_block_state(
 
     // 9. Double plants upper half (175:8..15): copy species from lower half directly below
     if id == 175 && (meta & 0x08) != 0 {
-        if let Some(lower) = block_at(sections, x, wy - 1, z) {
+        if let Some(lower) = get_rel(0, -1, 0) {
             if lower.block_id() == 175 && (lower.metadata() & 0x08) == 0 {
                 return translate_block_state(lower, version) - 1;
             }
@@ -2310,17 +2481,16 @@ fn resolve_neighbor_block_state(
 
     // 10. Fire (51): side/ceiling attachments when not resting on a solid block below
     if id == 51 {
-        let solid_below = block_at(sections, x, wy - 1, z)
-            .is_some_and(|b| is_full_opaque_cube_1_8(b.block_id()));
+        let solid_below = get_rel(0, -1, 0).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id()));
         let (north, east, south, west, up) = if solid_below {
             (false, false, false, false, false)
         } else {
             (
-                block_at(sections, x, wy, z - 1).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
-                block_at(sections, x + 1, wy, z).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
-                block_at(sections, x, wy, z + 1).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
-                block_at(sections, x - 1, wy, z).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
-                block_at(sections, x, wy + 1, z).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
+                get_rel(0, 0, -1).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
+                get_rel(1, 0, 0).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
+                get_rel(0, 0, 1).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
+                get_rel(-1, 0, 0).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
+                get_rel(0, 1, 0).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id())),
             )
         };
         return generated::fire_state(version.protocol, meta, north, east, south, west, up) as i32;
@@ -2328,21 +2498,14 @@ fn resolve_neighbor_block_state(
 
     // 11. Redstone wire (55): cardinal side / step-up connections
     if id == 55 {
-        let above_solid = block_at(sections, x, wy + 1, z)
-            .is_some_and(|b| is_full_opaque_cube_1_8(b.block_id()));
+        let above_solid = get_rel(0, 1, 0).is_some_and(|b| is_full_opaque_cube_1_8(b.block_id()));
         let wire_dir = |dx: i32, dz: i32| -> WireConnection {
-            let nb = block_at(sections, x + dx, wy, z + dz).unwrap_or(BlockState::AIR);
+            let nb = get_rel(dx, 0, dz).unwrap_or(BlockState::AIR);
             let nb_solid = is_full_opaque_cube_1_8(nb.block_id());
-            if nb_solid
-                && !above_solid
-                && block_at(sections, x + dx, wy + 1, z + dz)
-                    .is_some_and(|b| b.block_id() == 55)
-            {
+            if nb_solid && !above_solid && get_rel(dx, 1, dz).is_some_and(|b| b.block_id() == 55) {
                 WireConnection::Up
             } else if is_redstone_connectable_1_8(nb.block_id())
-                || (!nb_solid
-                    && block_at(sections, x + dx, wy - 1, z + dz)
-                        .is_some_and(|b| b.block_id() == 55))
+                || (!nb_solid && get_rel(dx, -1, dz).is_some_and(|b| b.block_id() == 55))
             {
                 WireConnection::Side
             } else {
@@ -2365,7 +2528,7 @@ fn resolve_neighbor_block_state(
         // 1.8.9 tripwire hook facing: 0=South (+Z), 1=West (-X), 2=North (-Z), 3=East (+X).
         // A hook only connects to a tripwire if the hook faces TOWARD that tripwire.
         let connects = |dx: i32, dz: i32, required_hook_facing: u8| {
-            block_at(sections, x + dx, wy, z + dz).is_some_and(|b| match b.block_id() {
+            get_rel(dx, 0, dz).is_some_and(|b| match b.block_id() {
                 132 => true,
                 131 => (b.metadata() & 0x03) == required_hook_facing,
                 _ => false,
@@ -5608,5 +5771,565 @@ mod tests {
         assert_eq!(r2.read_u8().unwrap(), 15);
         let long_cnt2 = r2.read_varint().unwrap() as usize;
         assert_eq!(long_cnt2, 1024); // 4096 / (64/15)
+    }
+
+    fn unpack_spanning(longs: &[i64], bits: usize, count: usize) -> Vec<u32> {
+        let mask = (1u64 << bits) - 1;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let bit_idx = i * bits;
+            let long_idx = bit_idx / 64;
+            let offset = bit_idx % 64;
+            let mut v = ((longs[long_idx] as u64) >> offset) & mask;
+            if offset + bits > 64 {
+                v |= ((longs[long_idx + 1] as u64) << (64 - offset)) & mask;
+            }
+            out.push(v as u32);
+        }
+        out
+    }
+
+    /// Decodes section 0's 4096 wire block state IDs from a `ChunkData` payload across
+    /// `1.13.x` (`393..477`), `1.14–1.17.1` (`477..757`), and `1.18–26.4.1+` (`>= 757`).
+    fn decode_section0_blocks_for_version(payload: &[u8], ver: ProtocolVersion) -> Vec<i32> {
+        if ver.protocol >= 757 {
+            let (_hm, sections, ..) = parse_1_18_plus_packet(payload, ver);
+            return sections[BOTTOM_EMPTY_SECTIONS].2.clone();
+        }
+        let mut pr = PacketReader::new(payload);
+        let _cx = pr.read_i32().unwrap();
+        let _cz = pr.read_i32().unwrap();
+        let full_chunk = if ver.protocol < 755 {
+            pr.read_bool().unwrap()
+        } else {
+            true
+        };
+        if (735..=736).contains(&ver.protocol) {
+            let _ignore_old = pr.read_bool().unwrap();
+        }
+        if ver.protocol >= 755 {
+            let _mask_len = pr.read_varint().unwrap();
+            let _mask = pr.read_i64().unwrap();
+        } else {
+            let _mask = pr.read_varint().unwrap();
+        }
+        if ver.protocol >= 477 {
+            assert_eq!(pr.read_u8().unwrap(), 0x0A);
+            let nlen = pr.read_u16().unwrap() as usize;
+            pr.read_bytes(nlen).unwrap();
+            let _ = crate::multiversion::nbt_text::read_compound_entries(&mut pr, 0).unwrap();
+            if ver.protocol >= 755 || (ver.protocol >= 573 && full_chunk) {
+                if ver.protocol >= 751 {
+                    let bcnt = pr.read_varint().unwrap() as usize;
+                    for _ in 0..bcnt {
+                        let _ = pr.read_varint().unwrap();
+                    }
+                } else {
+                    for _ in 0..1024 {
+                        let _ = pr.read_i32().unwrap();
+                    }
+                }
+            }
+        }
+        let sec_bytes = pr.read_byte_array().unwrap();
+        let mut dr = PacketReader::new(&sec_bytes);
+        if ver.protocol >= 477 {
+            let _non_air = dr.read_i16().unwrap();
+        }
+        let bpe = dr.read_u8().unwrap();
+        let spanning = ver.protocol < 735;
+        let palette = if bpe <= 8 {
+            let pal_len = dr.read_varint().unwrap() as usize;
+            let mut pal = Vec::with_capacity(pal_len);
+            for _ in 0..pal_len {
+                pal.push(dr.read_varint().unwrap());
+            }
+            Some(pal)
+        } else {
+            None
+        };
+        let long_cnt = dr.read_varint().unwrap() as usize;
+        let mut longs = Vec::with_capacity(long_cnt);
+        for _ in 0..long_cnt {
+            longs.push(dr.read_i64().unwrap());
+        }
+        let raw_vals = if spanning {
+            unpack_spanning(&longs, bpe as usize, 4096)
+        } else {
+            unpack_non_spanning(&longs, bpe as usize, 4096)
+        };
+        if let Some(pal) = palette {
+            raw_vals.into_iter().map(|i| pal[i as usize]).collect()
+        } else {
+            raw_vals.into_iter().map(|v| v as i32).collect()
+        }
+    }
+
+    #[test]
+    fn connector_cube_1_13_unification_matches_vanilla_and_anticheat() {
+        // Must connect on 1.13+ (matching collision.rs::is_opaque_connector_cube 1:1)
+        assert!(is_connector_cube_1_13(BlockState::new(1, 0))); // stone
+        assert!(is_connector_cube_1_13(BlockState::new(88, 0))); // soul_sand
+        assert!(is_connector_cube_1_13(BlockState::new(89, 0))); // glowstone
+        assert!(is_connector_cube_1_13(BlockState::new(165, 0))); // slime_block
+        assert!(is_connector_cube_1_13(BlockState::new(174, 0))); // packed_ice
+        assert!(is_connector_cube_1_13(BlockState::new(43, 0))); // double_stone_slab
+        for facing in 0..=5u8 {
+            assert!(
+                is_connector_cube_1_13(BlockState::new(29, facing)),
+                "retracted sticky piston facing {facing} must connect"
+            );
+            assert!(
+                is_connector_cube_1_13(BlockState::new(33, facing)),
+                "retracted piston facing {facing} must connect"
+            );
+            assert!(
+                !is_connector_cube_1_13(BlockState::new(29, facing | 0x08)),
+                "extended sticky piston facing {facing} must not connect"
+            );
+            assert!(
+                !is_connector_cube_1_13(BlockState::new(33, facing | 0x08)),
+                "extended piston facing {facing} must not connect"
+            );
+        }
+
+        // Must NOT connect as opaque connector cubes
+        for excluded_id in [18, 20, 52, 79, 86, 91, 95, 103, 138, 161, 166] {
+            assert!(
+                !is_connector_cube_1_13(BlockState::new(excluded_id, 0)),
+                "block {excluded_id} must not be a 1.13+ connector cube"
+            );
+        }
+
+        // Verify fence, wall, iron bars, and glass pane end-to-end against SLIME, SOUL_SAND,
+        // retracted vs extended PISTON, MOB_SPAWNER, and GLASS across 1.13+ versions!
+        let pos = BlockPos::new(10, 64, 10);
+        let east_pos = BlockPos::new(11, 64, 10);
+        for ver in [
+            ProtocolVersion::V1_13_2,
+            ProtocolVersion::V1_16_4,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            for (neighbor, fence_wall_conn, pane_conn, label) in [
+                (BlockState::new(88, 0), true, true, "soul_sand"),
+                (BlockState::new(165, 0), true, true, "slime_block"),
+                (BlockState::new(29, 1), true, true, "retracted_sticky_piston"),
+                (BlockState::new(33, 2), true, true, "retracted_piston"),
+                (BlockState::new(29, 9), false, false, "extended_sticky_piston"),
+                (BlockState::new(33, 10), false, false, "extended_piston"),
+                (BlockState::new(52, 0), false, false, "mob_spawner"),
+                (BlockState::new(20, 0), false, true, "glass"),
+                (BlockState::new(95, 3), false, true, "stained_glass"),
+                (BlockState::new(86, 0), false, false, "pumpkin"),
+                (BlockState::new(103, 0), false, false, "melon"),
+                (BlockState::new(166, 0), false, false, "barrier"),
+            ] {
+                let lookup = |p: BlockPos| (p == east_pos).then_some(neighbor);
+
+                // Oak fence & Nether brick fence
+                for fence_id in [85u16, 113u16, 188u16] {
+                    let st = BlockState::new(fence_id, 0);
+                    let expected = blocks::translate_connected_horizontal_block(
+                        st,
+                        false,
+                        fence_wall_conn,
+                        false,
+                        false,
+                        ver,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        translate_block_state_with_neighbors(st, pos, ver, lookup),
+                        expected,
+                        "fence {fence_id} vs {label} on {ver}"
+                    );
+                }
+
+                // Cobblestone wall
+                let wall = BlockState::new(139, 0);
+                let expected_wall = blocks::translate_connected_wall(
+                    wall,
+                    WallSide::None,
+                    if fence_wall_conn {
+                        WallSide::Low
+                    } else {
+                        WallSide::None
+                    },
+                    WallSide::None,
+                    WallSide::None,
+                    true,
+                    ver,
+                )
+                .unwrap();
+                assert_eq!(
+                    translate_block_state_with_neighbors(wall, pos, ver, lookup),
+                    expected_wall,
+                    "wall vs {label} on {ver}"
+                );
+
+                // Iron bars & glass panes
+                for pane_id in [101u16, 102u16, 160u16] {
+                    let st = BlockState::new(pane_id, 0);
+                    let expected_pane = blocks::translate_connected_horizontal_block(
+                        st, false, pane_conn, false, false, ver,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        translate_block_state_with_neighbors(st, pos, ver, lookup),
+                        expected_pane,
+                        "pane/bars {pane_id} vs {label} on {ver}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_chunk_seam_neighbors_match_interior_across_versions() {
+        // Use a negative chunk coordinate (-1, -2) to also exercise signed world->local math:
+        // chunk (-1, -2) covers world X in -16..=-1, Z in -32..=-17.
+        let chunk_x = -1i32;
+        let chunk_z = -2i32;
+        let base_x = chunk_x * 16; // -16
+        let base_z = chunk_z * 16; // -32
+
+        let mut world: HashMap<BlockPos, BlockState> = HashMap::new();
+        let mut states = vec![BlockState::AIR; 4096];
+        let mut set_world = |wx: i32, wy: i32, wz: i32, st: BlockState| {
+            world.insert(BlockPos::new(wx, wy, wz), st);
+            let lx = wx - base_x;
+            let lz = wz - base_z;
+            if (0..16).contains(&lx) && (0..16).contains(&wy) && (0..16).contains(&lz) {
+                let idx = ((wy as usize) << 8) | ((lz as usize) << 4) | (lx as usize);
+                states[idx] = st;
+            }
+        };
+
+        // 1. East seam (x = 15): wooden fence connecting East into chunk (0, -2) stone
+        set_world(base_x + 15, 4, base_z + 2, BlockState::new(85, 0));
+        set_world(base_x + 16, 4, base_z + 2, BlockState::new(1, 0));
+        // Mirror interior at x = 6
+        set_world(base_x + 6, 4, base_z + 2, BlockState::new(85, 0));
+        set_world(base_x + 7, 4, base_z + 2, BlockState::new(1, 0));
+
+        // 2. West seam (x = 0): straight E-W cobblestone wall (up = false) straddling chunk (-2, -2) | (-1, -2)
+        set_world(base_x - 1, 4, base_z + 4, BlockState::new(139, 0));
+        set_world(base_x, 4, base_z + 4, BlockState::new(139, 0));
+        set_world(base_x + 1, 4, base_z + 4, BlockState::new(139, 0));
+        // Mirror interior at x = 6
+        set_world(base_x + 5, 4, base_z + 4, BlockState::new(139, 0));
+        set_world(base_x + 6, 4, base_z + 4, BlockState::new(139, 0));
+        set_world(base_x + 7, 4, base_z + 4, BlockState::new(139, 0));
+
+        // 3. East seam (x = 15): stacked wall with upper arm crossing seam -> east = WallSide::Tall!
+        set_world(base_x + 15, 4, base_z + 6, BlockState::new(139, 0));
+        set_world(base_x + 16, 4, base_z + 6, BlockState::new(139, 0));
+        set_world(base_x + 15, 5, base_z + 6, BlockState::new(139, 0));
+        set_world(base_x + 16, 5, base_z + 6, BlockState::new(139, 0));
+        // Mirror interior at x = 6
+        set_world(base_x + 6, 4, base_z + 6, BlockState::new(139, 0));
+        set_world(base_x + 7, 4, base_z + 6, BlockState::new(139, 0));
+        set_world(base_x + 6, 5, base_z + 6, BlockState::new(139, 0));
+        set_world(base_x + 7, 5, base_z + 6, BlockState::new(139, 0));
+
+        // 4. North seam (z = 0): iron bars connecting North into chunk (-1, -3) retracted piston
+        set_world(base_x + 3, 4, base_z, BlockState::new(101, 0));
+        set_world(base_x + 3, 4, base_z - 1, BlockState::new(33, 0));
+        // Mirror interior at z = 8
+        set_world(base_x + 3, 4, base_z + 8, BlockState::new(101, 0));
+        set_world(base_x + 3, 4, base_z + 7, BlockState::new(33, 0));
+
+        // 5. South seam (z = 15): glass pane connecting South into chunk (-1, -1) slime block
+        set_world(base_x + 11, 4, base_z + 15, BlockState::new(102, 0));
+        set_world(base_x + 11, 4, base_z + 16, BlockState::new(165, 0));
+        // Mirror interior at z = 8 (well separated from x = 3 iron bars and x = 8 stairs)
+        set_world(base_x + 11, 4, base_z + 8, BlockState::new(102, 0));
+        set_world(base_x + 11, 4, base_z + 9, BlockState::new(165, 0));
+
+        // 6. East seam (x = 15): outer-right corner oak stair (facing East=0; front East stair at x=16 faces South=2)
+        set_world(base_x + 15, 4, base_z + 9, BlockState::new(53, 0));
+        set_world(base_x + 16, 4, base_z + 9, BlockState::new(53, 2));
+        // Mirror interior at x = 8
+        set_world(base_x + 8, 4, base_z + 9, BlockState::new(53, 0));
+        set_world(base_x + 9, 4, base_z + 9, BlockState::new(53, 2));
+
+        // 7. West seam (x = 0): inner-left corner cobblestone stair (facing East=0; back West stair at x=-1 faces North=3)
+        set_world(base_x, 4, base_z + 11, BlockState::new(67, 0));
+        set_world(base_x - 1, 4, base_z + 11, BlockState::new(67, 3));
+        // Mirror interior at x = 8
+        set_world(base_x + 8, 4, base_z + 11, BlockState::new(67, 0));
+        set_world(base_x + 7, 4, base_z + 11, BlockState::new(67, 3));
+
+        // 8. East seam (x = 15): double chest facing South (meta = 3) with East partner at x = 16 -> ChestType::Right
+        set_world(base_x + 15, 4, base_z + 13, BlockState::new(54, 3));
+        set_world(base_x + 16, 4, base_z + 13, BlockState::new(54, 3));
+        // Mirror interior at x = 8
+        set_world(base_x + 8, 4, base_z + 13, BlockState::new(54, 3));
+        set_world(base_x + 9, 4, base_z + 13, BlockState::new(54, 3));
+
+        // 9. West seam (x = 0): oak fence gate (meta = 0, E-W bar) with cobblestone wall at x = -1 -> in_wall = true
+        set_world(base_x, 4, base_z + 14, BlockState::new(107, 0));
+        set_world(base_x - 1, 4, base_z + 14, BlockState::new(139, 0));
+        // Mirror interior at x = 8
+        set_world(base_x + 8, 4, base_z + 14, BlockState::new(107, 0));
+        set_world(base_x + 7, 4, base_z + 14, BlockState::new(139, 0));
+
+        let biomes = [1u8; 256];
+        let (mask, raw) = build_1_8_9_sections(&[(0, states)], true, Some(&biomes));
+        let idx_of = |lx: usize, ly: usize, lz: usize| (ly << 8) | (lz << 4) | lx;
+
+        let seam_vs_interior = [
+            ((15, 4, 2), (6, 4, 2), "east-seam wooden fence"),
+            ((0, 4, 4), (6, 4, 4), "west-seam straight cobblestone wall (up=false)"),
+            ((15, 4, 6), (6, 4, 6), "east-seam stacked cobblestone wall (Tall)"),
+            ((3, 4, 0), (3, 4, 8), "north-seam iron bars -> retracted piston"),
+            ((11, 4, 15), (11, 4, 8), "south-seam glass pane -> slime block"),
+            ((15, 4, 9), (8, 4, 9), "east-seam outer corner stair"),
+            ((0, 4, 11), (8, 4, 11), "west-seam inner corner stair"),
+            ((15, 4, 13), (8, 4, 13), "east-seam double chest"),
+            ((0, 4, 14), (8, 4, 14), "west-seam in_wall fence gate"),
+        ];
+
+        for ver in [
+            ProtocolVersion::V1_13_2,
+            ProtocolVersion::V1_16_4, // protocol 754 = 1.16.4 / 1.16.5
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            let with_nb = translate_chunk_data_with_neighbors(
+                ver,
+                Dimension::Overworld,
+                true,
+                chunk_x,
+                chunk_z,
+                true,
+                mask,
+                &raw,
+                &[],
+                |p| world.get(&p).copied(),
+            )
+            .unwrap();
+            let without_nb = translate_chunk_data_with_block_entities(
+                ver,
+                Dimension::Overworld,
+                true,
+                chunk_x,
+                chunk_z,
+                true,
+                mask,
+                &raw,
+                &[],
+            )
+            .unwrap();
+
+            let sec0_with = decode_section0_blocks_for_version(&with_nb, ver);
+            let sec0_without = decode_section0_blocks_for_version(&without_nb, ver);
+
+            for &((sx, sy, sz), (ix, iy, iz), label) in &seam_vs_interior {
+                let seam_id = sec0_with[idx_of(sx, sy, sz)];
+                let interior_id = sec0_with[idx_of(ix, iy, iz)];
+                let broken_seam_id = sec0_without[idx_of(sx, sy, sz)];
+
+                assert_eq!(
+                    seam_id, interior_id,
+                    "{label} on {ver}: seam state {seam_id} must match interior state {interior_id}"
+                );
+                assert_ne!(
+                    seam_id, broken_seam_id,
+                    "{label} on {ver}: seam state should actually depend on external neighbor"
+                );
+
+                // Must also match `translate_block_state_with_neighbors` 1:1!
+                let world_pos = BlockPos::new(base_x + sx as i32, sy as i32, base_z + sz as i32);
+                let block_st = world[&world_pos];
+                let single_id =
+                    translate_block_state_with_neighbors(block_st, world_pos, ver, |p| {
+                        world.get(&p).copied()
+                    });
+                assert_eq!(
+                    single_id, seam_id,
+                    "{label} on {ver}: translate_block_state_with_neighbors must match chunk state"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn translate_block_state_with_neighbors_preserves_all_neighbor_states() {
+        // Predicate sanity checks
+        for id in [
+            2, 3, 51, 53, 54, 55, 64, 67, 71, 85, 101, 102, 106, 107, 108, 109, 110, 113, 114,
+            128, 132, 134, 135, 136, 139, 146, 156, 160, 163, 164, 175, 180, 183, 187, 188, 192,
+            193, 197,
+        ] {
+            assert!(
+                block_needs_neighbor_state_1_13(id),
+                "block {id} should require neighbor state on 1.13+"
+            );
+        }
+        assert!(!block_needs_neighbor_state_1_13(0));
+        assert!(!block_needs_neighbor_state_1_13(1));
+        assert!(!block_needs_neighbor_state_1_13(35));
+        assert!(!block_state_needs_neighbor_state_1_13(BlockState::new(3, 0))); // regular dirt
+        assert!(block_state_needs_neighbor_state_1_13(BlockState::new(3, 2))); // podzol
+        assert!(!block_state_needs_neighbor_state_1_13(BlockState::new(175, 5))); // lower peony
+        assert!(block_state_needs_neighbor_state_1_13(BlockState::new(175, 8))); // upper double plant
+
+        // Legacy (< 393) returns raw (id << 4) | meta untouched without invoking closure
+        for legacy in [ProtocolVersion::V1_8_9, ProtocolVersion::V1_12_2] {
+            let st = BlockState::new(64, 0x09);
+            let res = translate_block_state_with_neighbors(
+                st,
+                BlockPos::new(5, 65, 5),
+                legacy,
+                |_| panic!("legacy protocol {legacy} must not query neighbors"),
+            );
+            assert_eq!(res, st.0 as i32);
+        }
+
+        let pos = BlockPos::new(10, 64, 10);
+        for ver in [
+            ProtocolVersion::V1_13_2,
+            ProtocolVersion::V1_16_4,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            // 1. Upper & lower door halves across ALL 7 door types:
+            //    lower = facing South (1) | open (4) => meta 5
+            //    upper = upper (8) | hinge Right (1) | powered (2) => meta 11
+            for door_id in [64u16, 71, 193, 194, 195, 196, 197] {
+                let lower_pos = pos;
+                let upper_pos = BlockPos::new(10, 65, 10);
+                let lower_st = BlockState::new(door_id, 5);
+                let upper_st = BlockState::new(door_id, 11);
+                let lookup = |p: BlockPos| {
+                    if p == lower_pos {
+                        Some(lower_st)
+                    } else if p == upper_pos {
+                        Some(upper_st)
+                    } else {
+                        None
+                    }
+                };
+                let got_upper = translate_block_state_with_neighbors(upper_st, upper_pos, ver, lookup);
+                let exp_upper = blocks::translate_door_pair(door_id, 5, 11, true, ver).unwrap();
+                let raw_upper = translate_block_state(upper_st, ver);
+                assert_eq!(got_upper, exp_upper, "upper door {door_id} on {ver}");
+                assert_ne!(
+                    got_upper, raw_upper,
+                    "upper open South door {door_id} must not collapse to closed default on {ver}"
+                );
+
+                let got_lower = translate_block_state_with_neighbors(lower_st, lower_pos, ver, lookup);
+                let exp_lower = blocks::translate_door_pair(door_id, 5, 11, false, ver).unwrap();
+                assert_eq!(got_lower, exp_lower, "lower door {door_id} on {ver}");
+            }
+
+            // 2. Cobblestone wall: straight N-S (up=false) vs corner N+E (up=true)
+            let straight_wall = translate_block_state_with_neighbors(
+                BlockState::new(139, 0),
+                pos,
+                ver,
+                |p| {
+                    (p == BlockPos::new(10, 64, 9) || p == BlockPos::new(10, 64, 11))
+                        .then_some(BlockState::new(139, 0))
+                },
+            );
+            assert_eq!(
+                straight_wall,
+                blocks::translate_connected_wall(
+                    BlockState::new(139, 0),
+                    WallSide::Low,
+                    WallSide::None,
+                    WallSide::Low,
+                    WallSide::None,
+                    false,
+                    ver,
+                )
+                .unwrap()
+            );
+
+            let corner_wall = translate_block_state_with_neighbors(
+                BlockState::new(139, 0),
+                pos,
+                ver,
+                |p| {
+                    (p == BlockPos::new(10, 64, 9) || p == BlockPos::new(11, 64, 10))
+                        .then_some(BlockState::new(139, 0))
+                },
+            );
+            assert_eq!(
+                corner_wall,
+                blocks::translate_connected_wall(
+                    BlockState::new(139, 0),
+                    WallSide::Low,
+                    WallSide::Low,
+                    WallSide::None,
+                    WallSide::None,
+                    true,
+                    ver,
+                )
+                .unwrap()
+            );
+            assert_ne!(straight_wall, corner_wall);
+
+            // 3. Double chest (Left & Right) + Trapped double chest
+            for chest_id in [54u16, 146u16] {
+                let st = BlockState::new(chest_id, 2); // facing North; CW=East (+1,0), CCW=West (-1,0)
+                let left = translate_block_state_with_neighbors(st, pos, ver, |p| {
+                    (p == BlockPos::new(11, 64, 10)).then_some(st)
+                });
+                let right = translate_block_state_with_neighbors(st, pos, ver, |p| {
+                    (p == BlockPos::new(9, 64, 10)).then_some(st)
+                });
+                assert_eq!(
+                    left,
+                    blocks::translate_connected_chest(st, ChestType::Left, ver).unwrap()
+                );
+                assert_eq!(
+                    right,
+                    blocks::translate_connected_chest(st, ChestType::Right, ver).unwrap()
+                );
+                assert_ne!(left, right);
+            }
+
+            // 4. Inner & Outer corner stairs (top-half upside-down stairs too!)
+            let stair_top_north = BlockState::new(53, 3 | 4); // facing North (3), Top half (4)
+            let outer_left = translate_block_state_with_neighbors(stair_top_north, pos, ver, |p| {
+                // Front (North = z-1) has top-half stair facing West (ccw of North = 1 | 4 = 5)
+                (p == BlockPos::new(10, 64, 9)).then_some(BlockState::new(53, 1 | 4))
+            });
+            assert_eq!(
+                outer_left,
+                blocks::translate_connected_stairs(stair_top_north, StairShape::OuterLeft, ver)
+                    .unwrap()
+            );
+
+            let inner_right = translate_block_state_with_neighbors(stair_top_north, pos, ver, |p| {
+                // Back (South = z+1) has top-half stair facing East (cw of North = 0 | 4 = 4)
+                (p == BlockPos::new(10, 64, 11)).then_some(BlockState::new(53, 4))
+            });
+            assert_eq!(
+                inner_right,
+                blocks::translate_connected_stairs(stair_top_north, StairShape::InnerRight, ver)
+                    .unwrap()
+            );
+
+            // 5. Double plant upper half inherits lower species (peony = 175:5)
+            let upper_peony = translate_block_state_with_neighbors(
+                BlockState::new(175, 8),
+                BlockPos::new(10, 65, 10),
+                ver,
+                |p| (p == BlockPos::new(10, 64, 10)).then_some(BlockState::new(175, 5)),
+            );
+            assert_eq!(
+                upper_peony,
+                translate_block_state(BlockState::new(175, 5), ver) - 1
+            );
+        }
     }
 }

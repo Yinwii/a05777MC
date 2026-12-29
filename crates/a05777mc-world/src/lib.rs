@@ -4,6 +4,7 @@
 pub mod anvil;
 pub mod block;
 pub mod chunk;
+pub mod duels_maps;
 pub mod entity;
 pub mod generator;
 pub mod hypixel_importer;

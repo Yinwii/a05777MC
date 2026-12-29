@@ -1,7 +1,8 @@
 //! Deterministic CLI tool to generate and verify a05777MC's 100% original `.mca` world assets
-//! (`maps/bw_lobby` + all 18 original themed BedWars arenas) and all 36 arena TOML configs
-//! under `config/bedwars/arenas/`.
+//! (`maps/bw_lobby`, all 18 original themed BedWars arenas, and all 3 PvP Duels arenas) plus
+//! all 36 BedWars arena TOML configs under `config/bedwars/arenas/`.
 
+use a05777mc_world::duels_maps::build_all_duels_maps;
 use a05777mc_world::map_builder::{
     build_all_maps_with_configs, build_bw_lobby, inspect_world_stats,
 };
@@ -10,12 +11,33 @@ use std::path::PathBuf;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let lobby_only = args.iter().any(|a| a == "--lobby-only");
+    let duels_only = args.iter().any(|a| a == "--duels-only");
     let no_configs = args.iter().any(|a| a == "--no-configs");
     let maps_root = args
         .iter()
         .find(|a| !a.starts_with("--"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("maps"));
+
+    if duels_only {
+        let duels_reports = build_all_duels_maps(maps_root.join("duels"))?;
+        for r in &duels_reports {
+            println!(
+                "Generated duels/{:<12}: {:>2} ch | {:>2} IDs | {:>5} blocks | BE:{:>2} | L>={:<2}",
+                r.slug,
+                r.chunk_count,
+                r.unique_block_ids,
+                r.total_blocks,
+                r.tile_entities,
+                r.min_floor_light,
+            );
+        }
+        println!(
+            "Total: {} original PvP Duels arenas generated & validated!",
+            duels_reports.len()
+        );
+        return Ok(());
+    }
 
     if lobby_only {
         build_bw_lobby(maps_root.join("bw_lobby"))?;
@@ -70,9 +92,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rush_s,
         );
     }
+
+    let duels_reports = build_all_duels_maps(maps_root.join("duels"))?;
+    for r in &duels_reports {
+        println!(
+            "Generated duels/{:<12}: {:>2} ch | {:>2} IDs | {:>5} blocks | BE:{:>2} | L>={:<2}",
+            r.slug,
+            r.chunk_count,
+            r.unique_block_ids,
+            r.total_blocks,
+            r.tile_entities,
+            r.min_floor_light,
+        );
+    }
+
     println!(
-        "Total: {} original BedWars worlds, {total_configs} arena configs generated & validated!",
-        reports.len()
+        "Total: {} original BedWars worlds ({total_configs} arena configs) + {} PvP Duels arenas generated & validated!",
+        reports.len(),
+        duels_reports.len()
     );
     Ok(())
 }

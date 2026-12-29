@@ -6269,13 +6269,22 @@ fn wave4_arm_swing_window_click_using_item_cursor_and_tick_end() {
     assert_eq!(engine.players.get(&p).unwrap().lock().open_window_id, None);
     assert_eq!(engine.players.get(&p).unwrap().lock().inv_move_buffer, 0.0);
 
-    // 3. set_using_item: sprinting while using item flags Speed (NoSlow-SprintUse) after grace
+    // 3. set_using_item: sprinting while using item across >= 3 movement ticks flags Speed (NoSlow-SprintUse)
     engine.set_player_sprinting(p, true);
     let _ = engine.set_using_item(p, true, 100);
     let mut noslow_flagged = false;
     for t in 1..=8u64 {
-        let v = engine.set_using_item(p, true, 100 + t * 60);
-        if v.iter().any(|x| x.check == CheckType::Speed) {
+        let ts = 100 + t * 60;
+        let vm = engine.check_movement(
+            p,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            ts,
+            t,
+        );
+        let v = engine.set_using_item(p, true, ts);
+        if vm.iter().chain(v.iter()).any(|x| x.check == CheckType::Speed) {
             noslow_flagged = true;
             break;
         }
@@ -8429,7 +8438,7 @@ fn issue1_velocity_1214_high_jitter_render_frame_and_exempt_zero_fp_and_antikb_c
     // TransactionPong now lands in render loop (3 ticks BEFORE client game tick applies KB!)
     assert!(engine.on_transaction_response(legit, vel_tx, t + 5).is_empty());
     assert_eq!(engine.players.get(&legit).unwrap().lock().confirmed_kbs.len(), 1);
-    assert_eq!(engine.players.get(&legit).unwrap().lock().confirmed_kbs[0].max_wait_ticks, 4);
+    assert_eq!(engine.players.get(&legit).unwrap().lock().confirmed_kbs[0].max_wait_ticks, 6);
 
     // 3 pre-KB ticks after render-frame TransactionPong -> STILL 0 Velocity FP on 1.14+!
     for i in 0..3_u64 {
@@ -8507,7 +8516,7 @@ fn issue1_velocity_1214_high_jitter_render_frame_and_exempt_zero_fp_and_antikb_c
     );
     assert!(engine.on_transaction_response(antikb_tx, ak_tx, at + 20).is_empty());
     let mut caught_tx_antikb = false;
-    for i in 1..=5_u64 {
+    for i in 1..=7_u64 {
         at += 50;
         let vs = engine.check_movement(
             antikb_tx,
@@ -9351,16 +9360,20 @@ fn wave3c_autoblock_noslow_cycle_entity_action_interact_and_bed_defense_occlusio
 
     // 3. `on_entity_action_post`: `NoSlow-SprintStart` + `EntityAction` PostPacket on 1.8.9.
     let ea = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
-    let _ = engine.set_using_item_ext(ea, true, ItemUseKind::Consumable, 20_000);
-    let _ = engine.on_entity_action_post_at(ea, true, 20_100);
-    let v_sprint_start = engine.on_entity_action_post_at(ea, true, 20_160);
+    let _ = engine.set_using_item_ext(ea, true, ItemUseKind::Consumable, 20_800);
+    // Advance 2 movement ticks during item use (`use_pulse_move_ticks >= 2` required by anti-stall gate).
+    let _ = engine.check_movement(ea, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &flat, 20_850, 1);
+    let _ = engine.check_movement(ea, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &flat, 20_900, 2);
+    let _ = engine.on_entity_action_post_at(ea, true, 20_920);
+    let v_sprint_start = engine.on_entity_action_post_at(ea, true, 20_940);
     assert!(
         v_sprint_start
             .iter()
             .any(|v| v.check == CheckType::Speed && v.detail.contains("NoSlow-SprintStart")),
         "StartSprinting while using item must trigger Speed (NoSlow-SprintStart): {v_sprint_start:?}"
     );
-    let _ = engine.set_using_item(ea, false, 20_200);
+    let _ = engine.set_using_item(ea, false, 20_950);
+    let _ = engine.check_movement(ea, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &flat, 20_950, 3);
 
     let mut saw_ea_post = false;
     for i in 0..7_u64 {
@@ -9995,5 +10008,283 @@ fn harden_c1_last_stall_packed_eye_in_water_shallow_flowing_and_pose_1ulp() {
     assert!(
         (pose - PLAYER_HEIGHT).abs() < 1e-9,
         "1.14+ player flush against wall at 1 ULP must keep standing pose 1.8, got {pose}"
+    );
+}
+
+#[test]
+fn wave2a_engine_kb_queue_server_hooks_tp_timeout_and_117_deferred_hover() {
+    let mut cfg = AnticheatConfig::default();
+    if let Some(fly_cfg) = cfg.checks.get_mut("fly") {
+        fly_cfg.setback_vl = 2.0;
+    }
+    let engine = AnticheatEngine::new(cfg);
+
+    let mut flat_blocks = StdMap::new();
+    for x in -12..=12 {
+        for z in -12..=12 {
+            flat_blocks.insert(BlockPos::new(x, 63, z), BlockState::new(block::STONE, 0));
+        }
+    }
+    let flat = map_world(flat_blocks.clone());
+
+    // 1. Rapid 2-hit rod + sword KB queue: BOTH KBs stay queued (no destructive wipe!), wire
+    //    quantized to i16/8000, and taking the 2nd (sword) KB cleanly supersedes the 1st (rod) KB!
+    let kb_p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(kb_p, 47);
+    engine.on_player_ping(kb_p, 60);
+    engine.register_knockback(kb_p, 0.30001, 0.35001, 0.0); // Rod hit
+    engine.register_knockback(kb_p, 0.50001, 0.40001, 0.0); // Sword hit immediately after
+    {
+        let entry = engine.players.get(&kb_p).unwrap();
+        let d = entry.lock();
+        assert_eq!(
+            d.pending_knockbacks.len(),
+            2,
+            "rapid 2-hit rod+sword KB must keep BOTH entries in FIFO queue"
+        );
+        // Verify exact i16 / 8000.0 wire quantization
+        assert!((d.pending_knockbacks[0].vx - 2400.0 / 8000.0).abs() < 1e-12);
+        assert!((d.pending_knockbacks[1].vx - 4000.0 / 8000.0).abs() < 1e-12);
+    }
+    let v_kb = engine.check_movement(
+        kb_p,
+        "world",
+        Location::new(0.5 + 0.50, 64.40, 0.5, 0.0, 0.0, false),
+        &flat,
+        1_000,
+        1,
+    );
+    assert!(v_kb.is_empty(), "taking 2nd (sword) KB must supersede 1st (rod) KB cleanly: {v_kb:?}");
+    assert!(
+        engine.players.get(&kb_p).unwrap().lock().pending_knockbacks.is_empty(),
+        "older superseded rod KB must be cleared when sword KB matches"
+    );
+
+    // 2. New Wave 2B server hooks:
+    //    (a) `on_cancelled_block_break` & `on_cancelled_block_toggle` Phase 1-RTT grace (including 2-block door!)
+    let mut hook_blocks = flat_blocks.clone();
+    hook_blocks.insert(BlockPos::new(2, 64, 0), BlockState::new(block::STONE, 0));
+    hook_blocks.insert(BlockPos::new(2, 65, 0), BlockState::new(block::STONE, 0));
+    hook_blocks.insert(BlockPos::new(4, 64, 0), BlockState::new(block::WOODEN_DOOR, 0)); // closed West x=[4.0..4.1875]
+    hook_blocks.insert(BlockPos::new(4, 65, 0), BlockState::new(block::WOODEN_DOOR, 8));
+    let hook_world = map_world(hook_blocks);
+
+    let ph = setup_player(&engine, Location::new(1.5, 64.0, 0.5, -90.0, 0.0, true));
+    engine.set_player_protocol(ph, 769);
+    // Prime last_seen_now_ms at 2_000
+    assert!(engine
+        .check_movement(ph, "world", Location::new(1.5, 64.0, 0.5, -90.0, 0.0, true), &hook_world, 2_000, 1)
+        .is_empty());
+    engine.on_cancelled_block_break(ph, BlockPos::new(2, 64, 0));
+    engine.on_cancelled_block_break(ph, BlockPos::new(2, 65, 0));
+    let v_cb = engine.check_movement(
+        ph,
+        "world",
+        Location::new(1.90, 64.0, 0.5, -90.0, 0.0, true),
+        &hook_world,
+        2_050,
+        2,
+    );
+    assert!(
+        v_cb.iter().all(|v| v.check != CheckType::Phase),
+        "on_cancelled_block_break must grant 1-RTT Phase grace: {v_cb:?}"
+    );
+    // Toggle lower door half -> grants Phase grace to BOTH lower and upper door halves!
+    let door_p = setup_player(&engine, Location::new(3.6, 64.0, 0.5, -90.0, 0.0, true));
+    assert!(engine
+        .check_movement(door_p, "world", Location::new(3.6, 64.0, 0.5, -90.0, 0.0, true), &hook_world, 2_000, 1)
+        .is_empty());
+    engine.on_cancelled_block_toggle(door_p, BlockPos::new(4, 64, 0));
+    let v_door = engine.check_movement(
+        door_p,
+        "world",
+        Location::new(4.15, 64.0, 0.5, -90.0, 0.0, true),
+        &hook_world,
+        2_050,
+        2,
+    );
+    assert!(
+        v_door.iter().all(|v| v.check != CheckType::Phase),
+        "on_cancelled_block_toggle on lower door must grant Phase grace to both halves: {v_door:?}"
+    );
+
+    //    (b) `on_food_crossed_eat_threshold` suppresses NoSlow-SprintUse & prediction NoSlow during grace
+    let food_p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(food_p, 47);
+    engine.set_player_sprinting(food_p, true);
+    assert!(engine
+        .check_movement(food_p, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &flat, 3_000, 1)
+        .is_empty());
+    engine.on_food_crossed_eat_threshold(food_p);
+    let _ = engine.set_using_item_ext(food_p, true, ItemUseKind::Consumable, 3_000);
+    for i in 1..=4u64 {
+        let v_f = engine.check_movement(
+            food_p,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &flat,
+            3_000 + i * 50,
+            1 + i,
+        );
+        assert!(
+            v_f.iter().all(|v| v.check != CheckType::Speed),
+            "on_food_crossed_eat_threshold must suppress NoSlow within RTT+250ms grace: {v_f:?}"
+        );
+    }
+
+    //    (c) `clear_must_attack_slow` clears pending KeepSprint slowdown on cancelled/i-frame attack
+    let atk_p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    {
+        let entry = engine.players.get(&atk_p).unwrap();
+        let mut d = entry.lock();
+        d.must_attack_slow = true;
+        d.pending_attack_slowdown = true;
+        d.was_sprinting_on_attack = true;
+    }
+    engine.clear_must_attack_slow(atk_p);
+    {
+        let entry = engine.players.get(&atk_p).unwrap();
+        let d = entry.lock();
+        assert!(!d.must_attack_slow && !d.pending_attack_slowdown && !d.was_sprinting_on_attack);
+    }
+
+    // 3. Server teleport timeout (`on_player_teleport`) with stale distant position NEVER falls
+    //    through into `DeepPhase + Speed + Fly` triple VL bomb — silently re-syncs to `tp_loc`!
+    let tp_p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let dest = Location::new(10.5, 64.0, 0.5, 0.0, 0.0, true);
+    engine.on_player_teleport(tp_p, "world", dest);
+    for t in 1..=25u64 {
+        engine.tick_decay(t);
+    }
+    // Stale packet far from `dest` (horiz = 10.0 > 2.5) after teleport grace expires
+    let v_tp_timeout = engine.check_movement(
+        tp_p,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &flat,
+        5_000,
+        10,
+    );
+    assert!(
+        v_tp_timeout.is_empty(),
+        "server teleport timeout must silently re-sync without emitting Phase/Speed/Fly VL: {v_tp_timeout:?}"
+    );
+    assert!(
+        engine.has_pending_teleport(tp_p),
+        "silent teleport timeout re-sync must re-arm pending_teleport at tp_loc"
+    );
+
+    // 4. `1.17–1.20.6` airborne pre-`UseItem` dup `PosRot` defers `Fly (Hover)` for 1 packet:
+    //    - If `UseItem` (`record_right_click`) arrives within 25ms -> cancelled cleanly (0 Fly VL, 0 setback)!
+    //    - If `UseItem` does NOT arrive -> flushed on the very next packet (real Hover still caught)!
+    let mid_air_start = Location::new(0.5, 70.0, 0.5, 0.0, 0.0, false);
+    let dup_ok = setup_player(&engine, mid_air_start);
+    engine.set_player_protocol(dup_ok, 765);
+    // Warm up mid-air fall (`vy < -0.15` so stationary same_xyz triggers `Fly (Hover)`!)
+    let mut y = 70.0;
+    let mut vy = -0.0784000015258789;
+    let mut t_ms = 10_000u64;
+    let mut tick = 1u64;
+    for _ in 0..3 {
+        let next_y = y + vy;
+        assert!(engine
+            .check_movement(
+                dup_ok,
+                "world",
+                Location::new(0.5, next_y, 0.5, 0.0, 0.0, false),
+                &flat,
+                t_ms,
+                tick,
+            )
+            .is_empty());
+        y = next_y;
+        vy = (vy - 0.08) * 0.9800000190734863;
+        t_ms += 50;
+        tick += 1;
+    }
+    // Stationary airborne PosRot at `+70ms` (past `check_timer`'s 65ms fast-skip so prediction
+    // runs directly): `Fly (Hover)` MUST be deferred for 1 packet!
+    let posrot_ts = t_ms + 20;
+    let v_defer = engine.check_movement(
+        dup_ok,
+        "world",
+        Location::new(0.5, y, 0.5, 1.5, 0.0, false),
+        &flat,
+        posrot_ts,
+        tick,
+    );
+    assert!(
+        v_defer.is_empty(),
+        "1.20.4 pre-UseItem airborne dup PosRot must defer Fly (Hover) for 1 packet: {v_defer:?}"
+    );
+    assert!(
+        engine.players.get(&dup_ok).unwrap().lock().deferred_dup_hover_fly.is_some(),
+        "expected deferred_dup_hover_fly to be armed on airborne dup PosRot"
+    );
+    // `UseItem` arrives 5ms later -> cancels deferred hover!
+    engine.players.get(&dup_ok).unwrap().lock().last_seen_now_ms = posrot_ts + 5;
+    engine.record_right_click(dup_ok);
+    assert!(
+        engine.players.get(&dup_ok).unwrap().lock().deferred_dup_hover_fly.is_none(),
+        "UseItem within 25ms must cancel deferred_dup_hover_fly"
+    );
+    // Real Move arrives 10ms after PosRot with exact vanilla falling `y + vy` -> ZERO Fly VL!
+    let v_real_move = engine.check_movement(
+        dup_ok,
+        "world",
+        Location::new(0.5, y + vy, 0.5, 1.5, 0.0, false),
+        &flat,
+        posrot_ts + 10,
+        tick + 1,
+    );
+    assert!(
+        v_real_move.is_empty(),
+        "confirmed 1.20.4 PosRot->UseItem->Move must emit ZERO Fly VL / setback: {v_real_move:?}"
+    );
+    assert_eq!(engine.players.get(&dup_ok).unwrap().lock().vl(CheckType::Fly), 0.0);
+
+    // Without `UseItem`, the next packet MUST flush the deferred `Fly (Hover)` violation!
+    let dup_cheat = setup_player(&engine, mid_air_start);
+    engine.set_player_protocol(dup_cheat, 765);
+    let mut yc = 70.0;
+    let mut vyc = -0.0784000015258789;
+    let mut tc = 20_000u64;
+    let mut k = 1u64;
+    for _ in 0..3 {
+        let ny = yc + vyc;
+        let _ = engine.check_movement(
+            dup_cheat,
+            "world",
+            Location::new(0.5, ny, 0.5, 0.0, 0.0, false),
+            &flat,
+            tc,
+            k,
+        );
+        yc = ny;
+        vyc = (vyc - 0.08) * 0.9800000190734863;
+        tc += 50;
+        k += 1;
+    }
+    let cheat_posrot_ts = tc + 20; // +70ms from last move -> enters prediction & defers once
+    let _ = engine.check_movement(
+        dup_cheat,
+        "world",
+        Location::new(0.5, yc, 0.5, 0.0, 0.0, false),
+        &flat,
+        cheat_posrot_ts,
+        k,
+    );
+    assert!(engine.players.get(&dup_cheat).unwrap().lock().deferred_dup_hover_fly.is_some());
+    let v_flush = engine.check_movement(
+        dup_cheat,
+        "world",
+        Location::new(0.5, yc, 0.5, 0.0, 0.0, false),
+        &flat,
+        cheat_posrot_ts + 70,
+        k + 1,
+    );
+    assert!(
+        v_flush.iter().any(|v| v.check == CheckType::Fly),
+        "uncancelled mid-air hover without UseItem must flush Fly on next packet: {v_flush:?}"
     );
 }

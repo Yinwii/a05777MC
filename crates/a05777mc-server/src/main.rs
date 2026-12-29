@@ -4,6 +4,7 @@ use clap::Parser;
 use a05777mc_auth::AuthPlugin;
 use a05777mc_bedwars::BedwarsPlugin;
 use a05777mc_bwaddons::BwAddonsPlugin;
+use a05777mc_duels::DuelsPlugin;
 use a05777mc_example_plugin::ExamplePlugin;
 use a05777mc_killtitle::KillTitlePlugin;
 use a05777mc_lobby::LobbyPlugin;
@@ -131,6 +132,18 @@ struct Cli {
     /// 登录验证账号数据 JSON 持久化路径
     #[arg(long, default_value = "data/auth.json")]
     auth_data: PathBuf,
+
+    /// 不自动注册内置决斗 (Duels) 插件
+    #[arg(long)]
+    no_duels: bool,
+
+    /// 决斗插件配置文件路径
+    #[arg(long, default_value = "config/duels.toml")]
+    duels_config: PathBuf,
+
+    /// 决斗 ELO 与战绩 JSON 持久化路径
+    #[arg(long, default_value = "data/duels.json")]
+    duels_data: PathBuf,
 }
 
 fn bedwars_root_from_config(config_path: &Path) -> PathBuf {
@@ -182,6 +195,11 @@ fn main() -> anyhow::Result<()> {
         {
             cli.lobby_config = PathBuf::from("config/lobby.en.toml");
         }
+        if cli.duels_config == Path::new("config/duels.toml")
+            && Path::new("config/duels.en.toml").is_file()
+        {
+            cli.duels_config = PathBuf::from("config/duels.en.toml");
+        }
     }
     if let Some(bind) = cli.bind.take() {
         config.network.bind_address = bind;
@@ -214,6 +232,26 @@ fn main() -> anyhow::Result<()> {
     runtime.block_on(async_main(cli, config))
 }
 
+const DEFAULT_PLUGIN_LOAD_ORDER: &[&str] = &[
+    "a05777mc-auth",
+    "a05777mc-skins",
+    "a05777mc-bedwars",
+    "a05777mc-lobby",
+    "a05777mc-bwaddons",
+    "a05777mc-killtitle",
+    "a05777mc-owner-announcer",
+    "a05777mc-duels",
+];
+
+fn ensure_default_plugin_load_order(load_order: &mut Vec<String>) {
+    if load_order.is_empty() {
+        *load_order = DEFAULT_PLUGIN_LOAD_ORDER
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+    }
+}
+
 fn should_enable_example_plugin(cli: &Cli, config: &ServerConfig) -> bool {
     !cli.no_example_plugin
         && config.plugins.enabled
@@ -221,6 +259,7 @@ fn should_enable_example_plugin(cli: &Cli, config: &ServerConfig) -> bool {
 }
 
 async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
+    ensure_default_plugin_load_order(&mut config.plugins.load_order);
     let enable_lobby = !cli.no_lobby && config.plugins.enabled && cli.lobby_config.is_file();
     let enable_example_plugin = should_enable_example_plugin(&cli, &config);
     if enable_lobby && config.world.lobby_world.is_none() {
@@ -294,6 +333,12 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
         builder = builder.with_fallback_plugin(Box::new(AuthPlugin::with_paths(
             cli.auth_config.clone(),
             cli.auth_data.clone(),
+        )));
+    }
+    if !cli.no_duels && config.plugins.enabled {
+        builder = builder.with_fallback_plugin(Box::new(DuelsPlugin::with_paths(
+            cli.duels_config.clone(),
+            cli.duels_data.clone(),
         )));
     }
 
@@ -492,5 +537,56 @@ mod tests {
         assert!(custom_cli.no_auth);
         assert_eq!(custom_cli.auth_config, PathBuf::from("custom/auth.toml"));
         assert_eq!(custom_cli.auth_data, PathBuf::from("custom/auth.json"));
+    }
+
+    #[test]
+    fn cli_duels_flags_defaults_and_overrides() {
+        let default_cli = Cli::try_parse_from(["a05777mc-server"]).expect("parse default cli");
+        assert!(!default_cli.no_duels);
+        assert_eq!(default_cli.duels_config, PathBuf::from("config/duels.toml"));
+        assert_eq!(default_cli.duels_data, PathBuf::from("data/duels.json"));
+
+        let custom_cli = Cli::try_parse_from([
+            "a05777mc-server",
+            "--no-duels",
+            "--duels-config",
+            "custom/duels.toml",
+            "--duels-data",
+            "custom/duels.json",
+        ])
+        .expect("parse duels flags");
+        assert!(custom_cli.no_duels);
+        assert_eq!(custom_cli.duels_config, PathBuf::from("custom/duels.toml"));
+        assert_eq!(custom_cli.duels_data, PathBuf::from("custom/duels.json"));
+    }
+
+    #[test]
+    fn default_plugin_load_order_places_duels_after_core_plugins() {
+        let mut order = Vec::new();
+        ensure_default_plugin_load_order(&mut order);
+
+        let pos = |id: &str| {
+            order
+                .iter()
+                .position(|p| p == id)
+                .unwrap_or_else(|| panic!("missing {id} in default load_order"))
+        };
+        let duels_pos = pos("a05777mc-duels");
+        for prereq in [
+            "a05777mc-auth",
+            "a05777mc-skins",
+            "a05777mc-bedwars",
+            "a05777mc-lobby",
+        ] {
+            assert!(
+                pos(prereq) < duels_pos,
+                "{prereq} must appear before a05777mc-duels in default load_order"
+            );
+        }
+
+        // Non-empty explicit user load_order must be preserved verbatim.
+        let mut custom = vec!["a05777mc-lobby".to_string()];
+        ensure_default_plugin_load_order(&mut custom);
+        assert_eq!(custom, vec!["a05777mc-lobby".to_string()]);
     }
 }

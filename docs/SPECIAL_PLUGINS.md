@@ -2,13 +2,14 @@
 
 **English** | [简体中文](zh-CN/SPECIAL_PLUGINS.md)
 
-Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) and [`a05777mc-bedwars`](../crates/a05777mc-bedwars/src/lib.rs), the workspace includes five standalone plugins. `a05777mc-server` registers them as built-in fallbacks by default, and all five declare `crate-type = ["rlib", "cdylib"]` with `declare_plugin!` so compiled `.so` / `.dylib` / `.dll` libraries placed in `plugins/` override the built-ins:
+Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) and [`a05777mc-bedwars`](../crates/a05777mc-bedwars/src/lib.rs), the workspace includes six standalone plugins. `a05777mc-server` registers them as built-in fallbacks by default, and all six declare `crate-type = ["rlib", "cdylib"]` with `declare_plugin!` so compiled `.so` / `.dylib` / `.dll` libraries placed in `plugins/` override the built-ins:
 
 1. [`a05777mc-bwaddons`](../crates/a05777mc-bwaddons/src/lib.rs) (`id = "a05777mc-bwaddons"`) — Quick Deposit and Rush BedWars mode.
 2. [`a05777mc-killtitle`](../crates/a05777mc-killtitle/src/lib.rs) (`id = "a05777mc-killtitle"`) — Persistent 4-tier kill titles, chat prefixes, Tablist sorting, and rank-up broadcasts.
 3. [`a05777mc-owner-announcer`](../crates/a05777mc-owner-announcer/src/lib.rs) (`id = "a05777mc-owner-announcer"`) — Config-driven join banners for server owners and featured players.
 4. [`a05777mc-skins`](../crates/a05777mc-skins/src/lib.rs) (`id = "a05777mc-skins"`) — SkinsRestorer-style offline skin restoration and live `/skin` switching using pure-Rust TLS.
 5. [`a05777mc-auth`](../crates/a05777mc-auth/src/lib.rs) (`id = "a05777mc-auth"`) — AuthMe-style offline-mode account registration, PBKDF2-HMAC-SHA256 login, same-IP session resume, and pre-login lockdown.
+6. [`a05777mc-duels`](../crates/a05777mc-duels/src/lib.rs) (`id = "a05777mc-duels"`) — Classic & NoDebuff `1v1`/`2v2` Duels with `/duel` selector menu, queues, challenges, spectating, lobby NPC, stats/leaderboards, and 3 flat `48×48` arenas.
 
 > **Why `a05777mc-bwaddons` omits QQ bot notifications**: Unlike traditional Java `bwaddons` ports, this crate keeps only in-match mechanics and intentionally drops QQ group webhooks. Keeping external IM protocols and blocking HTTP callbacks out of the game server avoids stall risks; run an external log consumer if you want group notifications.
 
@@ -138,16 +139,24 @@ Implemented in [crates/a05777mc-auth/src/lib.rs](../crates/a05777mc-auth/src/lib
 | `/unregister <currentPassword>` | — | none | Verify current password and delete the caller's account. |
 | `/auth <register\|changepassword\|unregister\|forcelogin\|info\|reload>` | — | `a05777mc.auth.admin` | Administer accounts, force-login an online player, inspect registration/session info, or hot-reload `config/auth.toml`. |
 
-## 6. CLI Flags and Standalone Dynamic Libraries
+## 6. Classic & NoDebuff Duels (`a05777mc-duels`)
 
-All CLI disable flags (`--no-bwaddons`, `--no-killtitle`, `--no-owner-announcer`, `--no-skins`, `--no-auth`) and config/data path flags (`--auth-config`, `--auth-data`, etc.) are listed in [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags).
+Implemented in [crates/a05777mc-duels/src/lib.rs](../crates/a05777mc-duels/src/lib.rs). Reads [config/duels.toml](../config/duels.toml) (or [config/duels.en.toml](../config/duels.en.toml) in English mode) and persists wins, losses, streaks, and leaderboards to `data/duels.json`.
 
-To build these five plugins as standalone shared libraries (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) and override the built-in fallbacks:
+- **Modes & Arenas**: Supports `Classic` (iron armor/sword, bow, fishing rod, Flint and Steel) and `NoDebuff` (diamond armor/sword, Splash Healing II potions, Swiftness II & Fire Resistance drinkable potions returning empty glass bottles, cooked beef, and Ender Pearls with 16s cooldown & hunger drain) in both `1v1` and `2v2`, running on 3 procedurally generated flat `48×48` arenas (`colosseum`, `courtyard`, `temple`) with pooled concurrent instances and automatic idle cleanup.
+- **Lobby NPC & Isolation**: Spawns a clickable Duels NPC in `bw_lobby` and coordinates with `AuthApi` and `BedwarsApi` so unauthenticated players and active BedWars players stay cleanly isolated.
+- **`/duel` Command** (aliases `/duels`, `/1v1`): Run `/duel` with no arguments to open the selector menu, or use `queue <classic|nodebuff> [1v1|2v2]`, `leave`, `<player> [classic|nodebuff]`, `accept [player]`, `decline [player]`, `spectate <player>`, `stats [player]`, `top [classic|nodebuff]`, and `help`.
+
+## 7. CLI Flags and Standalone Dynamic Libraries
+
+All CLI disable flags (`--no-bwaddons`, `--no-killtitle`, `--no-owner-announcer`, `--no-skins`, `--no-auth`, `--no-duels`) and config/data path flags (`--auth-config`, `--auth-data`, `--duels-config`, `--duels-data`, etc.) are listed in [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags).
+
+To build these six plugins as standalone shared libraries (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) and override the built-in fallbacks:
 
 ```bash
-cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
+cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth -p a05777mc-duels
 mkdir -p plugins
-cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth}.so plugins/
+cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth,duels}.so plugins/
 ```
 
-Shared libraries use the same default relative paths (`config/bwaddons.toml`, `data/kill_titles.json`, `config/owner_announcer.toml`, `config/skins.toml`, `data/skins_cache.json`, `config/auth.toml`, `data/auth.json`) and must be built with the exact same `rustc` toolchain, build profile, and SDK as `a05777mc-server`. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety).
+Shared libraries use the same default relative paths (`config/bwaddons.toml`, `data/kill_titles.json`, `config/owner_announcer.toml`, `config/skins.toml`, `data/skins_cache.json`, `config/auth.toml`, `data/auth.json`, `config/duels.toml`, `data/duels.json`) and must be built with the exact same `rustc` toolchain, build profile, and SDK as `a05777mc-server`. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety).

@@ -163,23 +163,32 @@ pub fn enchant_level(item: Option<&ItemStack>, enchant_id: i16) -> u8 {
 
 /// Extracts `(sharpness_level, knockback_level)` from a melee weapon in a single NBT parse.
 pub fn melee_weapon_enchants(item: Option<&ItemStack>) -> (u8, u8) {
+    let (sharpness, knockback, _) = melee_weapon_enchants_full(item);
+    (sharpness, knockback)
+}
+
+/// Extracts `(sharpness_level, knockback_level, fire_aspect_level)` from a melee weapon in a
+/// single NBT parse (`16` = Sharpness, `19` = Knockback, `20` = Fire Aspect).
+pub fn melee_weapon_enchants_full(item: Option<&ItemStack>) -> (u8, u8, u8) {
     let Some(stack) = item else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     if stack.is_empty() || stack.nbt_bytes.is_none() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let mut sharpness = 0u8;
     let mut knockback = 0u8;
+    let mut fire_aspect = 0u8;
     for (id, raw_lvl) in parse_item_enchants(stack) {
         let lvl = raw_lvl.clamp(0, 255) as u8;
         match id {
             16 => sharpness = sharpness.max(lvl),
             19 => knockback = knockback.max(lvl),
+            20 => fire_aspect = fire_aspect.max(lvl),
             _ => {}
         }
     }
-    (sharpness, knockback)
+    (sharpness, knockback, fire_aspect)
 }
 
 /// Extracts `(power_level, punch_level, has_infinity)` from a bow in a single NBT parse.
@@ -330,13 +339,14 @@ pub struct MeleeAttackInput<'a> {
     pub weakness_amp: Option<i8>,
 }
 
-/// Result of evaluating 1.8.9 offensive melee damage, crit status, and Sharpness level.
+/// Result of evaluating 1.8.9 offensive melee damage, crit status, and melee enchants.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MeleeAttackResult {
     pub raw_damage: f32,
     pub is_crit: bool,
     pub sharpness_level: u8,
     pub knockback_level: u8,
+    pub fire_aspect_level: u8,
 }
 
 /// Computes authentic 1.8.9 offensive melee damage:
@@ -370,7 +380,8 @@ pub fn compute_melee_attack(input: &MeleeAttackInput<'_>) -> MeleeAttackResult {
         dmg *= 1.5;
     }
 
-    let (sharpness_level, knockback_level) = melee_weapon_enchants(input.held_item);
+    let (sharpness_level, knockback_level, fire_aspect_level) =
+        melee_weapon_enchants_full(input.held_item);
     if sharpness_level > 0 {
         dmg += 1.25 * f32::from(sharpness_level);
     }
@@ -380,18 +391,45 @@ pub fn compute_melee_attack(input: &MeleeAttackInput<'_>) -> MeleeAttackResult {
         is_crit,
         sharpness_level,
         knockback_level,
+        fire_aspect_level,
     }
 }
 
 /// Applies victim defensive reductions in authentic 1.8.9 order:
-/// Sword Blocking -> Armor (`4%` per point, skipped for Fall/Void) -> Protection EPF (`3%` per EPF,
-/// capped at `20`, skipped for Void) -> Resistance (`20% * (amp + 1)`, skipped for Void).
+/// Sword Blocking -> Armor (`4%` per point, skipped for Fall/Void/Custom) -> Protection EPF
+/// (`3%` per EPF, capped at `20`, skipped for Void) -> Resistance (`20% * (amp + 1)`, skipped for Void).
+///
+/// `DamageCause::Fire` (used by BedWars Fireballs and standing-in-fire `inFire`) IS reduced by
+/// base armor points here; use [`apply_defense_reductions_ex`] with `bypass_base_armor = true`
+/// ONLY for 20 Hz `onFire` burn ticks.
 pub fn apply_defense_reductions(
     raw_damage: f32,
     cause: DamageCause,
     victim_sword_blocking: bool,
     victim_armor: &[Slot; 4],
     victim_resistance_amp: Option<i8>,
+) -> f32 {
+    apply_defense_reductions_ex(
+        raw_damage,
+        cause,
+        victim_sword_blocking,
+        victim_armor,
+        victim_resistance_amp,
+        false,
+    )
+}
+
+/// Extended variant of [`apply_defense_reductions`] with explicit `bypass_base_armor` control
+/// (set `bypass_base_armor = true` ONLY for authentic 1.8.9 `DamageSource.onFire` 20 Hz burn
+/// ticks, which skip base armor points while still respecting Protection / Fire Protection EPF
+/// and Resistance).
+pub fn apply_defense_reductions_ex(
+    raw_damage: f32,
+    cause: DamageCause,
+    victim_sword_blocking: bool,
+    victim_armor: &[Slot; 4],
+    victim_resistance_amp: Option<i8>,
+    bypass_base_armor: bool,
 ) -> f32 {
     if !raw_damage.is_finite() || raw_damage <= 0.0 {
         return 0.0;
@@ -412,11 +450,13 @@ pub fn apply_defense_reductions(
         dmg = (dmg + 1.0) * 0.5;
     }
 
-    // 2. Armor defense (skipped for Fall | Void | Custom magic/wither)
-    if !matches!(
-        cause,
-        DamageCause::Fall | DamageCause::Void | DamageCause::Custom
-    ) {
+    // 2. Armor defense (skipped for Fall | Void | Custom magic/wither, or explicit onFire burn)
+    if !bypass_base_armor
+        && !matches!(
+            cause,
+            DamageCause::Fall | DamageCause::Void | DamageCause::Custom
+        )
+    {
         let points = total_armor_points(victim_armor);
         if points > 0 {
             dmg *= 1.0 - 0.04 * f32::from(points.min(20));
@@ -670,42 +710,42 @@ pub const fn food_restore_values(item_id: i16) -> Option<(i32, f32)> {
     }
 }
 
-/// Extracts potion effects `(effect_id, amplifier, duration_ticks)` from a drinkable Potion (`373`),
-/// reading `CustomPotionEffects` NBT first and falling back to 1.8.9 potion metadata bits.
-pub fn potion_effects_from_item(item: &ItemStack) -> Vec<(i8, i8, i32)> {
-    if item.item_id != 373 || (item.damage & 0x4000) != 0 {
-        return Vec::new();
-    }
-    if let Some(root) = parse_item_nbt(item) {
-        if let Some(list) = root.get_list("CustomPotionEffects") {
-            let mut parsed = Vec::with_capacity(list.len());
-            for tag in list {
-                if let Some(c) = tag.as_compound() {
-                    let id = c
-                        .get_byte("Id")
-                        .or_else(|| c.get_int("Id").map(|v| v as i8));
-                    let amp = c
-                        .get_byte("Amplifier")
-                        .or_else(|| c.get_int("Amplifier").map(|v| v as i8))
-                        .unwrap_or(0);
-                    let dur = c
-                        .get_int("Duration")
-                        .or_else(|| c.get_short("Duration").map(i32::from))
-                        .unwrap_or(0);
-                    if let Some(eff_id) = id {
-                        parsed.push((eff_id, amp.max(0), dur.max(0)));
-                    }
-                }
-            }
-            if !parsed.is_empty() {
-                return parsed;
+/// Returns `true` if `item` is a 1.8.9 splash Potion (`item_id == 373` with bit `0x4000` set).
+pub const fn is_splash_potion(item: &ItemStack) -> bool {
+    !item.is_empty() && item.item_id == 373 && (item.damage & 0x4000) != 0
+}
+
+/// Parses `CustomPotionEffects` NBT entries from a potion item if present and non-empty.
+pub fn custom_potion_effects_from_item(item: &ItemStack) -> Option<Vec<(i8, i8, i32)>> {
+    let root = parse_item_nbt(item)?;
+    let list = root.get_list("CustomPotionEffects")?;
+    let mut parsed = Vec::with_capacity(list.len());
+    for tag in list {
+        if let Some(c) = tag.as_compound() {
+            let id = c
+                .get_byte("Id")
+                .or_else(|| c.get_int("Id").map(|v| v as i8));
+            let amp = c
+                .get_byte("Amplifier")
+                .or_else(|| c.get_int("Amplifier").map(|v| v as i8))
+                .unwrap_or(0);
+            let dur = c
+                .get_int("Duration")
+                .or_else(|| c.get_short("Duration").map(i32::from))
+                .unwrap_or(0);
+            if let Some(eff_id) = id {
+                parsed.push((eff_id, amp.max(0), dur.max(0)));
             }
         }
     }
+    (!parsed.is_empty()).then_some(parsed)
+}
 
-    let base = item.damage & 0x0F;
-    let strong = (item.damage & 0x20) != 0;
-    let extended = (item.damage & 0x40) != 0;
+/// Decodes Minecraft 1.8.9 potion damage bits into `(effect_id, amplifier, base_duration_ticks)`.
+pub fn potion_effects_from_damage(damage: i16) -> Vec<(i8, i8, i32)> {
+    let base = damage & 0x0F;
+    let strong = (damage & 0x20) != 0;
+    let extended = (damage & 0x40) != 0;
     let amp: i8 = if strong { 1 } else { 0 };
     match base {
         1 => {
@@ -768,6 +808,50 @@ pub fn potion_effects_from_item(item: &ItemStack) -> Vec<(i8, i8, i32)> {
         14 => vec![(14, 0, if extended { 9600 } else { 3600 })], // Invisibility
         _ => Vec::new(),
     }
+}
+
+/// Extracts potion effects `(effect_id, amplifier, duration_ticks)` from a drinkable Potion (`373`),
+/// reading `CustomPotionEffects` NBT first and falling back to 1.8.9 potion metadata bits.
+pub fn potion_effects_from_item(item: &ItemStack) -> Vec<(i8, i8, i32)> {
+    if item.item_id != 373 || (item.damage & 0x4000) != 0 {
+        return Vec::new();
+    }
+    if let Some(custom) = custom_potion_effects_from_item(item) {
+        return custom;
+    }
+    potion_effects_from_damage(item.damage)
+}
+
+/// Computes the authentic 1.8.9 splash potion proximity factor (`0.0..=1.0`).
+/// Direct hits always receive `1.0`; players within `4.0` blocks of impact receive
+/// `(1.0 - dist / 4.0).clamp(0.0, 1.0)`.
+pub fn splash_potion_scale(dist: f64, is_direct_hit: bool) -> f64 {
+    if is_direct_hit {
+        1.0
+    } else if !dist.is_finite() || dist >= 4.0 {
+        0.0
+    } else {
+        (1.0 - dist / 4.0).clamp(0.0, 1.0)
+    }
+}
+
+/// Computes distance-scaled instant healing/damage HP for a splash potion:
+/// `(scale * base_amount + 0.5).floor()`.
+pub fn splash_instant_amount(base_amount: f32, scale: f64) -> f32 {
+    if !scale.is_finite() || scale <= 0.0 || !base_amount.is_finite() || base_amount <= 0.0 {
+        return 0.0;
+    }
+    ((scale as f32) * base_amount + 0.5).floor()
+}
+
+/// Computes distance-scaled timed splash potion duration (`base_ticks * 0.75 * scale`), returning
+/// `None` when below the vanilla 20-tick minimum threshold.
+pub fn splash_timed_duration(base_ticks: i32, scale: f64) -> Option<i32> {
+    if base_ticks <= 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let scaled = ((base_ticks as f64) * 0.75 * scale).round() as i32;
+    (scaled >= 20).then_some(scaled)
 }
 
 #[cfg(test)]
@@ -1034,5 +1118,121 @@ mod tests {
         let blended = compute_blended_potion_color([(1, 0), (8, 0)]);
         assert_ne!(blended, 0);
         assert_ne!(blended, 0x7C_AF_C6_i32);
+    }
+
+    #[test]
+    fn fire_aspect_extraction_and_fire_armor_vs_on_fire_burn_bypass() {
+        let fire_sword = ItemStack::new(276, 1, 0).with_enchants(&[(16, 1), (19, 1), (20, 2)]);
+        assert_eq!(melee_weapon_enchants_full(Some(&fire_sword)), (1, 1, 2));
+        let attack = compute_melee_attack(&MeleeAttackInput {
+            held_item: Some(&fire_sword),
+            attacker_on_ground: true,
+            attacker_last_vy: 0.0,
+            attacker_sprinting: false,
+            attacker_in_water: false,
+            attacker_on_climbable: false,
+            attacker_has_blindness: false,
+            attacker_riding: false,
+            strength_amp: None,
+            weakness_amp: None,
+        });
+        assert_eq!(attack.fire_aspect_level, 2);
+
+        // Full unenchanted Diamond armor (20 pts = 80% reduction):
+        // - Standard DamageCause::Fire (BedWars Fireball & standing-in-fire `inFire`) IS reduced by base armor!
+        let full_diamond: [Slot; 4] = [
+            Some(ItemStack::new(310, 1, 0)),
+            Some(ItemStack::new(311, 1, 0)),
+            Some(ItemStack::new(312, 1, 0)),
+            Some(ItemStack::new(313, 1, 0)),
+        ];
+        let fireball_diamond =
+            apply_defense_reductions(5.0, DamageCause::Fire, false, &full_diamond, None);
+        assert!(
+            (fireball_diamond - 1.0).abs() < 1e-5,
+            "DamageCause::Fire (BedWars Fireball / inFire) must be reduced 80% by full diamond armor (got {fireball_diamond})"
+        );
+
+        // - 20 Hz `onFire` burn tick (`bypass_base_armor = true`) skips base armor points!
+        let burn_diamond = apply_defense_reductions_ex(
+            1.0,
+            DamageCause::Fire,
+            false,
+            &full_diamond,
+            None,
+            true,
+        );
+        assert!(
+            (burn_diamond - 1.0).abs() < 1e-5,
+            "onFire burn tick must bypass base diamond armor (got {burn_diamond})"
+        );
+
+        // Fire Protection IV on diamond helmet (3 armor pts = 12%, EPF = 8 -> 24% reduction):
+        // - onFire burn skips base armor -> 0.76
+        // - Fireball / inFire applies both base armor (0.88) and Fire Prot EPF (0.76) -> 0.6688
+        let fire_prot_armor: [Slot; 4] = [
+            Some(ItemStack::new(310, 1, 0).with_enchants(&[(1, 4)])),
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(compute_protection_epf(&fire_prot_armor, DamageCause::Fire), 8);
+        let burn_fp = apply_defense_reductions_ex(
+            1.0,
+            DamageCause::Fire,
+            false,
+            &fire_prot_armor,
+            None,
+            true,
+        );
+        assert!((burn_fp - 0.76).abs() < 1e-5);
+        let in_fire_fp =
+            apply_defense_reductions(1.0, DamageCause::Fire, false, &fire_prot_armor, None);
+        assert!((in_fire_fp - 0.6688).abs() < 1e-4);
+
+        // Resistance I still reduces onFire burn by 20%
+        let burn_res = apply_defense_reductions_ex(
+            1.0,
+            DamageCause::Fire,
+            false,
+            &full_diamond,
+            Some(0),
+            true,
+        );
+        assert!((burn_res - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn splash_potion_decode_distance_scaling_and_non_consumable() {
+        let splash_heal_2 = ItemStack::new(373, 1, 16421); // 0x4025
+        let splash_speed_2 = ItemStack::new(373, 1, 16418); // 0x4022
+        let splash_fire_res_ext = ItemStack::new(373, 1, 16451); // 0x4043
+        let drinkable_speed_2 = ItemStack::new(373, 1, 8226);
+
+        assert!(is_splash_potion(&splash_heal_2));
+        assert!(is_splash_potion(&splash_speed_2));
+        assert!(is_splash_potion(&splash_fire_res_ext));
+        assert!(!is_splash_potion(&drinkable_speed_2));
+
+        // Critical for NoSlow: splash potions MUST NOT be consumable!
+        assert!(!is_consumable_item(&splash_heal_2));
+        assert!(!is_consumable_item(&splash_speed_2));
+        assert!(is_consumable_item(&drinkable_speed_2));
+
+        assert_eq!(potion_effects_from_damage(16421), vec![(6, 1, 1)]); // Instant Health II
+        assert_eq!(potion_effects_from_damage(16428), vec![(7, 1, 1)]); // Instant Damage II
+        assert_eq!(potion_effects_from_damage(16418), vec![(1, 1, 1800)]); // Speed II
+        assert_eq!(potion_effects_from_damage(16451), vec![(12, 0, 9600)]); // Fire Res Ext
+
+        // Instant Health II distance scaling
+        assert_eq!(splash_instant_amount(8.0, splash_potion_scale(0.0, true)), 8.0);
+        assert_eq!(splash_instant_amount(8.0, splash_potion_scale(1.0, false)), 6.0);
+        assert_eq!(splash_instant_amount(8.0, splash_potion_scale(2.0, false)), 4.0);
+        assert_eq!(splash_instant_amount(8.0, splash_potion_scale(4.0, false)), 0.0);
+
+        // Timed splash scaling (0.75 * base * scale, minimum 20 ticks)
+        assert_eq!(splash_timed_duration(1800, 1.0), Some(1350));
+        assert_eq!(splash_timed_duration(9600, 1.0), Some(7200));
+        assert_eq!(splash_timed_duration(900, 0.025), None); // 16.875 < 20 ticks
     }
 }

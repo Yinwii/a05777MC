@@ -5,15 +5,15 @@
 //! offset resolution, surface physics helpers, and 3D multi-box DDA ray occlusion checks.
 
 use crate::aabb::{dda_segment_clear, Aabb};
-use crate::blocks::{is_stairs, BlockLookup};
+use crate::blocks::{is_liquid, is_stairs, BlockLookup};
 use a05777mc_types::{BlockPos, BlockState, Direction};
 use a05777mc_world::block;
 
 /// Maximum number of collision AABBs stored on the stack in a [`BoxList`].
-pub const MAX_COLLISION_BOXES: usize = 96;
+pub const MAX_COLLISION_BOXES: usize = 192;
 
-/// Maximum number of cached [`BlockState`] cells stored on the stack in a [`LocalWorldCache`] (`6 * 6 * 6`).
-pub const LOCAL_WORLD_CACHE_CAP: usize = 216;
+/// Maximum number of cached [`BlockState`] cells stored on the stack in a [`LocalWorldCache`] (`8 * 8 * 8`).
+pub const LOCAL_WORLD_CACHE_CAP: usize = 512;
 
 /// Maximum number of cached [`BlockState`] cells stored on the stack in a [`RaycastWorldCache`]
 /// (`1536` cells = 3 KB on stack; covers `12 × 8 × 12 = 1152` attack/bed raycast spans plus `±1`
@@ -198,7 +198,7 @@ pub struct FixedWorldCache<const CAP: usize> {
     all_loaded: bool,
 }
 
-/// Stack-allocated 3D movement snapshot of up to `6 * 6 * 6 = 216` [`BlockState`] cells.
+/// Stack-allocated 3D movement snapshot of up to `8 * 8 * 8 = 512` [`BlockState`] cells.
 pub type LocalWorldCache = FixedWorldCache<LOCAL_WORLD_CACHE_CAP>;
 
 /// Stack-allocated 3D raycast snapshot of up to `1536` [`BlockState`] cells (3 KB on stack, zero
@@ -947,18 +947,31 @@ const fn is_static_full_cube(state: BlockState) -> bool {
     )
 }
 
-/// Returns `true` if a full cube `state` is opaque enough for fences/walls to connect to in vanilla MC.
+/// Returns `true` if `state` is opaque/solid enough for fences/walls/panes to connect to in vanilla MC.
 ///
-/// Matches vanilla `1.8.9–1.12.2` (`BlockFence.canConnectTo` / `BlockWall.canConnectTo`, which
-/// explicitly exclude `Material.gourd` — pumpkins, jack-o-lanterns, melons — as well as translucent
-/// materials and barriers) and `1.13+` (`cannotConnect`).
+/// Aligns with vanilla `1.8.9–26.4.1+` connection rules:
+/// - `SOUL_SAND (88)` connects on all versions despite its `0.875` collision height.
+/// - `SLIME (165)` connects on `1.13+` (`protocol >= 393`), not on `1.8.9–1.12.2`.
+/// - `MOB_SPAWNER (52)` does NOT connect on any version.
+/// - Excludes translucent cubes (`GLASS`, `STAINED_GLASS`, `ICE`, `LEAVES`, `BEACON`), `BARRIER`,
+///   and `Material.gourd` (`PUMPKIN`, `LIT_PUMPKIN`, `MELON_BLOCK`).
 #[inline]
-const fn is_opaque_connector_cube(state: BlockState) -> bool {
+const fn is_opaque_connector_cube(state: BlockState, protocol: i32) -> bool {
+    let id = state.block_id();
+    if id == block::SOUL_SAND {
+        return true;
+    }
+    if id == block::SLIME {
+        return protocol >= 393;
+    }
+    if id == block::MOB_SPAWNER {
+        return false;
+    }
     if !is_static_full_cube(state) {
         return false;
     }
     !matches!(
-        state.block_id(),
+        id,
         block::BARRIER
             | block::GLASS
             | block::STAINED_GLASS
@@ -988,7 +1001,7 @@ const fn can_fence_connect_to(
     };
     same_fence
         || can_connect_to_fence_gate(neighbor, axis_ns, protocol)
-        || is_opaque_connector_cube(neighbor)
+        || is_opaque_connector_cube(neighbor, protocol)
 }
 
 /// Returns `true` if a cobblestone wall connects to `neighbor` along `axis_ns` under `protocol`.
@@ -998,7 +1011,7 @@ const fn can_wall_connect_to(neighbor: BlockState, axis_ns: bool, protocol: i32)
     nid == block::COBBLESTONE_WALL
         || (protocol >= 393 && is_pane_or_bars(nid))
         || can_connect_to_fence_gate(neighbor, axis_ns, protocol)
-        || is_opaque_connector_cube(neighbor)
+        || is_opaque_connector_cube(neighbor, protocol)
 }
 
 /// Returns `true` if iron bars or a glass pane connect to `neighbor` under `protocol`.
@@ -1017,7 +1030,7 @@ const fn can_pane_connect_to(neighbor: BlockState, protocol: i32) -> bool {
                 nid,
                 block::PUMPKIN | block::LIT_PUMPKIN | block::MELON_BLOCK
             ))
-        || is_opaque_connector_cube(neighbor)
+        || is_opaque_connector_cube(neighbor, protocol)
 }
 
 /// Emits 1 or 2 merged collision boxes forming a center post (`[min_c..max_c]`) plus N/S/E/W arms
@@ -1276,7 +1289,8 @@ fn emit_block_boxes(
             );
         }
 
-        // Cobblestone Walls: center [0.25..0.75] + connected N/S/E/W arms, height 1.5 (1.0 occlusion)
+        // Cobblestone Walls: exact vanilla straight-wall `[0.3125..0.6875]` without post;
+        // center post `[0.25..0.75]` ONLY when `up == true` / non-straight; `1.13+` arms `[0.3125..0.6875]`.
         block::COBBLESTONE_WALL => {
             let top_y = if for_occlusion { 1.0 } else { 1.5 };
             let north = can_wall_connect_to(
@@ -1299,9 +1313,72 @@ fn emit_block_boxes(
                 false,
                 protocol,
             );
-            emit_post_and_arms(
-                x0, y0, z0, 0.25, 0.75, top_y, north, south, east, west, emit,
-            );
+            let straight_ns = north && south && !east && !west;
+            let straight_ew = east && west && !north && !south;
+            let above = get_neighbor(pos.offset(Direction::Up));
+            let up_post = !(straight_ns || straight_ew)
+                || (!above.is_air()
+                    && !is_liquid(above)
+                    && above.block_id() != block::COBBLESTONE_WALL);
+
+            if !up_post && straight_ns {
+                emit(Aabb::new(
+                    x0 + 0.3125,
+                    y0,
+                    z0,
+                    x0 + 0.6875,
+                    y0 + top_y,
+                    z0 + 1.0,
+                ));
+            } else if !up_post && straight_ew {
+                emit(Aabb::new(
+                    x0,
+                    y0,
+                    z0 + 0.3125,
+                    x0 + 1.0,
+                    y0 + top_y,
+                    z0 + 0.6875,
+                ));
+            } else if protocol >= 393 {
+                // Vanilla 1.13+ `WallBlock`: `[0.25..0.75]` center post (`up == true`) + `[0.3125..0.6875]` arms.
+                emit(Aabb::new(
+                    x0 + 0.25,
+                    y0,
+                    z0 + 0.25,
+                    x0 + 0.75,
+                    y0 + top_y,
+                    z0 + 0.75,
+                ));
+                if north || south {
+                    let min_z = if north { 0.0 } else { 0.3125 };
+                    let max_z = if south { 1.0 } else { 0.6875 };
+                    emit(Aabb::new(
+                        x0 + 0.3125,
+                        y0,
+                        z0 + min_z,
+                        x0 + 0.6875,
+                        y0 + top_y,
+                        z0 + max_z,
+                    ));
+                }
+                if east || west {
+                    let min_x = if west { 0.0 } else { 0.3125 };
+                    let max_x = if east { 1.0 } else { 0.6875 };
+                    emit(Aabb::new(
+                        x0 + min_x,
+                        y0,
+                        z0 + 0.3125,
+                        x0 + max_x,
+                        y0 + top_y,
+                        z0 + 0.6875,
+                    ));
+                }
+            } else {
+                // Vanilla 1.8.9–1.12.2 non-straight `BlockWall`: `[0.25..0.75]` post & connected arms.
+                emit_post_and_arms(
+                    x0, y0, z0, 0.25, 0.75, top_y, north, south, east, west, emit,
+                );
+            }
         }
 
         // Fence Gates: open -> 0 boxes; closed -> thin 1.5-tall bar (1.0 occlusion)
@@ -1496,9 +1573,57 @@ fn emit_block_boxes(
             ));
         }
 
-        // Beds
+        // Beds:
+        // - `1.8.9–1.12.2` (`protocol < 393`): solid `[0..1, 0..0.5625, 0..1]` box.
+        // - `1.13+` (`protocol >= 393`): vanilla `BedBlock` VoxelShape — raised mattress
+        //   `[0..1, 0.1875..0.5625, 0..1]` plus two outer `3×3×3` (`0.1875`) corner legs.
         block::BED => {
-            emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0 + 0.5625, z0 + 1.0));
+            if protocol >= 393 {
+                emit(Aabb::new(x0, y0 + 0.1875, z0, x0 + 1.0, y0 + 0.5625, z0 + 1.0));
+                let outer_dir = if (meta & 0x08) != 0 {
+                    meta & 0x03
+                } else {
+                    ((meta & 0x03) + 2) & 0x03
+                };
+                match outer_dir {
+                    // South (+Z): SW and SE legs
+                    0 => {
+                        emit(Aabb::new(x0, y0, z0 + 0.8125, x0 + 0.1875, y0 + 0.1875, z0 + 1.0));
+                        emit(Aabb::new(
+                            x0 + 0.8125,
+                            y0,
+                            z0 + 0.8125,
+                            x0 + 1.0,
+                            y0 + 0.1875,
+                            z0 + 1.0,
+                        ));
+                    }
+                    // West (-X): NW and SW legs
+                    1 => {
+                        emit(Aabb::new(x0, y0, z0, x0 + 0.1875, y0 + 0.1875, z0 + 0.1875));
+                        emit(Aabb::new(x0, y0, z0 + 0.8125, x0 + 0.1875, y0 + 0.1875, z0 + 1.0));
+                    }
+                    // North (-Z): NW and NE legs
+                    2 => {
+                        emit(Aabb::new(x0, y0, z0, x0 + 0.1875, y0 + 0.1875, z0 + 0.1875));
+                        emit(Aabb::new(x0 + 0.8125, y0, z0, x0 + 1.0, y0 + 0.1875, z0 + 0.1875));
+                    }
+                    // East (+X): NE and SE legs
+                    _ => {
+                        emit(Aabb::new(x0 + 0.8125, y0, z0, x0 + 1.0, y0 + 0.1875, z0 + 0.1875));
+                        emit(Aabb::new(
+                            x0 + 0.8125,
+                            y0,
+                            z0 + 0.8125,
+                            x0 + 1.0,
+                            y0 + 0.1875,
+                            z0 + 1.0,
+                        ));
+                    }
+                }
+            } else {
+                emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0 + 0.5625, z0 + 1.0));
+            }
         }
 
         // Carpets
@@ -1506,10 +1631,11 @@ fn emit_block_boxes(
             emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0 + 0.0625, z0 + 1.0));
         }
 
-        // Snow Layer (matches `blocks::block_collision_heights_for_protocol`):
+        // Snow Layer (matches vanilla `SnowLayerBlock::getCollisionShape` & `blocks::block_collision_heights_for_protocol`):
         // - `layers == 0` (1 layer): tangible 0-height floor plane on 1.8.9 (`protocol < 107`), passable on 1.9+
-        // - `layers == 7` (8 layers): full `1.0` block on 1.13+ (`protocol >= 393`), `0.875` on 1.8.9–1.12.2
-        // - `1 <= layers <= 6`: height `layers * 0.125`
+        // - `1 <= layers <= 7` (2..=8 layers): collision height is ALWAYS `layers * 0.125`
+        //   (`8-layer` meta `7` has collision height `0.875` across all versions, including 1.13+!),
+        //   while visual occlusion (`for_occlusion == true`) for 8 layers is a full `1.0` block.
         block::SNOW_LAYER => {
             let layers = meta & 0x07;
             if layers == 0 {
@@ -1517,7 +1643,7 @@ fn emit_block_boxes(
                     emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0, z0 + 1.0));
                 }
             } else {
-                let height = if layers == 7 && protocol >= 393 {
+                let height = if layers == 7 && for_occlusion {
                     1.0
                 } else {
                     f64::from(layers) * 0.125
@@ -1560,19 +1686,113 @@ fn emit_block_boxes(
             emit(Aabb::new(x0, y0, z0 + 0.875, x0 + 1.0, y0 + 1.0, z0 + 1.0));
         }
 
-        // Hopper: 5 boxes (bowl base + 4 outer rim walls of thickness 0.125)
+        // Hopper:
+        // - `1.8.9–1.12.2` (`protocol < 393`): 5 boxes (solid lower base `0..0.625` + 4 outer walls).
+        // - `1.13+` (`protocol >= 393`): vanilla `HopperBlock` VoxelShape — bowl floor `[0..1, 0.625..0.6875, 0..1]`,
+        //   4 upper rim walls (`y = 0.625..1.0`, thickness `0.125`), central funnel `[0.25..0.75, 0.25..0.625, 0.25..0.75]`,
+        //   and directional spout (`meta & 7`).
         block::HOPPER => {
-            let bowl_y = if protocol >= 393 { 0.6875 } else { 0.625 };
-            emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0 + bowl_y, z0 + 1.0));
-            emit(Aabb::new(x0, y0, z0, x0 + 0.125, y0 + 1.0, z0 + 1.0));
-            emit(Aabb::new(x0 + 0.875, y0, z0, x0 + 1.0, y0 + 1.0, z0 + 1.0));
-            emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0 + 1.0, z0 + 0.125));
-            emit(Aabb::new(x0, y0, z0 + 0.875, x0 + 1.0, y0 + 1.0, z0 + 1.0));
+            if protocol >= 393 {
+                emit(Aabb::new(x0, y0 + 0.625, z0, x0 + 1.0, y0 + 0.6875, z0 + 1.0));
+                emit(Aabb::new(x0, y0 + 0.625, z0, x0 + 0.125, y0 + 1.0, z0 + 1.0));
+                emit(Aabb::new(x0 + 0.875, y0 + 0.625, z0, x0 + 1.0, y0 + 1.0, z0 + 1.0));
+                emit(Aabb::new(x0, y0 + 0.625, z0, x0 + 1.0, y0 + 1.0, z0 + 0.125));
+                emit(Aabb::new(x0, y0 + 0.625, z0 + 0.875, x0 + 1.0, y0 + 1.0, z0 + 1.0));
+                emit(Aabb::new(
+                    x0 + 0.25,
+                    y0 + 0.25,
+                    z0 + 0.25,
+                    x0 + 0.75,
+                    y0 + 0.625,
+                    z0 + 0.75,
+                ));
+                let spout = match meta & 0x07 {
+                    // North (-Z)
+                    2 => Aabb::new(x0 + 0.375, y0 + 0.25, z0, x0 + 0.625, y0 + 0.5, z0 + 0.25),
+                    // South (+Z)
+                    3 => Aabb::new(x0 + 0.375, y0 + 0.25, z0 + 0.75, x0 + 0.625, y0 + 0.5, z0 + 1.0),
+                    // West (-X)
+                    4 => Aabb::new(x0, y0 + 0.25, z0 + 0.375, x0 + 0.25, y0 + 0.5, z0 + 0.625),
+                    // East (+X)
+                    5 => Aabb::new(x0 + 0.75, y0 + 0.25, z0 + 0.375, x0 + 1.0, y0 + 0.5, z0 + 0.625),
+                    // Down (-Y)
+                    _ => Aabb::new(x0 + 0.375, y0, z0 + 0.375, x0 + 0.625, y0 + 0.25, z0 + 0.625),
+                };
+                emit(spout);
+            } else {
+                emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0 + 0.625, z0 + 1.0));
+                emit(Aabb::new(x0, y0, z0, x0 + 0.125, y0 + 1.0, z0 + 1.0));
+                emit(Aabb::new(x0 + 0.875, y0, z0, x0 + 1.0, y0 + 1.0, z0 + 1.0));
+                emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0 + 1.0, z0 + 0.125));
+                emit(Aabb::new(x0, y0, z0 + 0.875, x0 + 1.0, y0 + 1.0, z0 + 1.0));
+            }
         }
 
-        // Anvil: oriented along Z (`meta & 1 == 0`) or X (`meta & 1 == 1`)
+        // Anvil: oriented along Z (`meta & 1 == 0`) or X (`meta & 1 == 1`).
+        // - `1.8.9–1.12.2` (`protocol < 393`): single `[0.125..0.875, 0..1, 0..1]` (or transposed) box.
+        // - `1.13+` (`protocol >= 393`): exact vanilla 4-box `AnvilBlock` VoxelShape (base, leg1, waist, top).
         block::ANVIL => {
-            if (meta & 0x01) == 0 {
+            if protocol >= 393 {
+                emit(Aabb::new(
+                    x0 + 0.125,
+                    y0,
+                    z0 + 0.125,
+                    x0 + 0.875,
+                    y0 + 0.25,
+                    z0 + 0.875,
+                ));
+                if (meta & 0x01) == 0 {
+                    emit(Aabb::new(
+                        x0 + 0.25,
+                        y0 + 0.25,
+                        z0 + 0.1875,
+                        x0 + 0.75,
+                        y0 + 0.3125,
+                        z0 + 0.8125,
+                    ));
+                    emit(Aabb::new(
+                        x0 + 0.375,
+                        y0 + 0.3125,
+                        z0 + 0.25,
+                        x0 + 0.625,
+                        y0 + 0.625,
+                        z0 + 0.75,
+                    ));
+                    emit(Aabb::new(
+                        x0 + 0.1875,
+                        y0 + 0.625,
+                        z0,
+                        x0 + 0.8125,
+                        y0 + 1.0,
+                        z0 + 1.0,
+                    ));
+                } else {
+                    emit(Aabb::new(
+                        x0 + 0.1875,
+                        y0 + 0.25,
+                        z0 + 0.25,
+                        x0 + 0.8125,
+                        y0 + 0.3125,
+                        z0 + 0.75,
+                    ));
+                    emit(Aabb::new(
+                        x0 + 0.25,
+                        y0 + 0.3125,
+                        z0 + 0.375,
+                        x0 + 0.75,
+                        y0 + 0.625,
+                        z0 + 0.625,
+                    ));
+                    emit(Aabb::new(
+                        x0,
+                        y0 + 0.625,
+                        z0 + 0.1875,
+                        x0 + 1.0,
+                        y0 + 1.0,
+                        z0 + 0.8125,
+                    ));
+                }
+            } else if (meta & 0x01) == 0 {
                 emit(Aabb::new(x0 + 0.125, y0, z0, x0 + 0.875, y0 + 1.0, z0 + 1.0));
             } else {
                 emit(Aabb::new(x0, y0, z0 + 0.125, x0 + 1.0, y0 + 1.0, z0 + 0.875));
@@ -1717,8 +1937,17 @@ fn emit_block_boxes(
         },
 
         // Brewing Stand: base plate + center rod
+        // (`1.13+` shrinks base plate from `[0..1]` to `[0.0625..0.9375]`)
         block::BREWING_STAND => {
-            emit(Aabb::new(x0, y0, z0, x0 + 1.0, y0 + 0.125, z0 + 1.0));
+            let pad = if protocol >= 393 { 0.0625 } else { 0.0 };
+            emit(Aabb::new(
+                x0 + pad,
+                y0,
+                z0 + pad,
+                x0 + 1.0 - pad,
+                y0 + 0.125,
+                z0 + 1.0 - pad,
+            ));
             emit(Aabb::new(
                 x0 + 0.4375,
                 y0,
@@ -2514,8 +2743,16 @@ mod tests {
         assert_eq!(hop_18.len(), 5);
         assert_eq!(hop_18.as_slice()[0].max_y, 0.625);
         let hop_113 = boxes_for(BlockState::new(block::HOPPER, 0), 393);
-        assert_eq!(hop_113.len(), 5);
-        assert_eq!(hop_113.as_slice()[0].max_y, 0.6875);
+        assert_eq!(hop_113.len(), 7);
+        assert_eq!(hop_113.as_slice()[0], Aabb::new(0.0, 0.625, 0.0, 1.0, 0.6875, 1.0));
+        assert_eq!(
+            hop_113.as_slice()[5],
+            Aabb::new(0.25, 0.25, 0.25, 0.75, 0.625, 0.75)
+        );
+        assert_eq!(
+            hop_113.as_slice()[6],
+            Aabb::new(0.375, 0.0, 0.375, 0.625, 0.25, 0.625)
+        );
 
         // Farmland: 1.0 on 1.8.9, 0.9375 on 1.10+
         assert_eq!(boxes_for(BlockState::new(block::FARMLAND, 0), 47).as_slice()[0].max_y, 1.0);
@@ -3270,11 +3507,21 @@ mod tests {
         let mut wall_world = MapWorld::new();
         wall_world.set(0, 64, 0, BlockState::new(block::COBBLESTONE_WALL, 0));
         wall_world.set(1, 64, 0, BlockState::new(block::SPRUCE_FENCE_GATE, 4)); // open, E-W bar
-        for proto in [47, 107, 393, 769] {
+        for proto in [47, 107] {
             assert_eq!(
                 boxes_in_world(&wall_world, BlockPos::new(0, 64, 0), proto).as_slice(),
                 &[Aabb::new(0.25, 64.0, 0.25, 1.0, 65.5, 0.75)],
                 "cobblestone wall must connect East to open E-W gate at proto {proto}"
+            );
+        }
+        for proto in [393, 769] {
+            assert_eq!(
+                boxes_in_world(&wall_world, BlockPos::new(0, 64, 0), proto).as_slice(),
+                &[
+                    Aabb::new(0.25, 64.0, 0.25, 0.75, 65.5, 0.75),
+                    Aabb::new(0.3125, 64.0, 0.3125, 1.0, 65.5, 0.6875),
+                ],
+                "1.13+ cobblestone wall must emit post + narrower 0.3125..0.6875 East arm at proto {proto}"
             );
         }
 
@@ -3397,19 +3644,14 @@ mod tests {
 
     #[test]
     fn eight_layer_snow_collision_height_version_split() {
-        // 8-layer snow (meta = 7): 0.875 on 1.8.9–1.12.2 (`protocol < 393`), 1.0 on 1.13+ (`protocol >= 393`)
-        for proto in [47, 107, 340] {
+        // 8-layer snow (meta = 7): vanilla `SnowLayerBlock::getCollisionShape` returns
+        // `SHAPE_BY_LAYER[layers - 1]` = `0.875` across ALL protocols (1.8.9 through 1.21.4+!),
+        // whereas visual occlusion is a full `1.0` cube.
+        for proto in [47, 107, 340, 393, 769] {
             assert_eq!(
                 boxes_for(BlockState::new(block::SNOW_LAYER, 7), proto).as_slice(),
                 &[Aabb::new(0.0, 0.0, 0.0, 1.0, 0.875, 1.0)],
-                "8-layer snow must be 0.875 tall at proto {proto}"
-            );
-        }
-        for proto in [393, 769] {
-            assert_eq!(
-                boxes_for(BlockState::new(block::SNOW_LAYER, 7), proto).as_slice(),
-                &[Aabb::new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)],
-                "8-layer snow must be 1.0 tall at proto {proto}"
+                "8-layer snow collision height must be 0.875 at proto {proto}"
             );
         }
         // 7-layer snow (meta = 6) remains 0.75 across all versions
@@ -3417,6 +3659,100 @@ mod tests {
             assert_eq!(
                 boxes_for(BlockState::new(block::SNOW_LAYER, 6), proto).as_slice(),
                 &[Aabb::new(0.0, 0.0, 0.0, 1.0, 0.75, 1.0)]
+            );
+        }
+    }
+
+    #[test]
+    fn straight_cobble_wall_1_13_shapes_and_connector_cubes() {
+        // 1. Straight E-W cobblestone wall (connected West + East, open above):
+        //    vanilla narrows from 0.25..0.75 down to 0.3125..0.6875 (no post)!
+        let mut straight_ew = MapWorld::new();
+        straight_ew.set(-1, 64, 0, BlockState::new(block::COBBLESTONE_WALL, 0));
+        straight_ew.set(0, 64, 0, BlockState::new(block::COBBLESTONE_WALL, 0));
+        straight_ew.set(1, 64, 0, BlockState::new(block::COBBLESTONE_WALL, 0));
+        for proto in [47, 107, 393, 769] {
+            assert_eq!(
+                boxes_in_world(&straight_ew, BlockPos::new(0, 64, 0), proto).as_slice(),
+                &[Aabb::new(0.0, 64.0, 0.3125, 1.0, 65.5, 0.6875)],
+                "straight E-W cobble wall must use narrow 0.3125..0.6875 width at proto {proto}"
+            );
+        }
+        // Placing a solid block above a straight wall restores the center post!
+        straight_ew.set(0, 65, 0, BlockState::new(block::STONE, 0));
+        assert_eq!(
+            boxes_in_world(&straight_ew, BlockPos::new(0, 64, 0), 47).as_slice(),
+            &[Aabb::new(0.0, 64.0, 0.25, 1.0, 65.5, 0.75)]
+        );
+        let post_113 = boxes_in_world(&straight_ew, BlockPos::new(0, 64, 0), 393);
+        assert!(post_113
+            .as_slice()
+            .contains(&Aabb::new(0.25, 64.0, 0.25, 0.75, 65.5, 0.75)));
+
+        // 2. 1.13+ Anvil 4-box shape (narrower 0.1875..0.8125 top and waist)
+        let anvil_z_113 = boxes_for(BlockState::new(block::ANVIL, 0), 393);
+        assert_eq!(anvil_z_113.len(), 4);
+        assert_eq!(
+            anvil_z_113.as_slice()[3],
+            Aabb::new(0.1875, 0.625, 0.0, 0.8125, 1.0, 1.0)
+        );
+        let anvil_x_113 = boxes_for(BlockState::new(block::ANVIL, 1), 393);
+        assert_eq!(anvil_x_113.len(), 4);
+        assert_eq!(
+            anvil_x_113.as_slice()[3],
+            Aabb::new(0.0, 0.625, 0.1875, 1.0, 1.0, 0.8125)
+        );
+
+        // 3. 1.13+ Brewing Stand base plate shrunk to 0.0625..0.9375
+        let brew_113 = boxes_for(BlockState::new(block::BREWING_STAND, 0), 393);
+        assert_eq!(brew_113.len(), 2);
+        assert_eq!(
+            brew_113.as_slice()[0],
+            Aabb::new(0.0625, 0.0, 0.0625, 0.9375, 0.125, 0.9375)
+        );
+
+        // 4. 1.13+ Bed mattress [0.1875..0.5625] + 2 outer corner legs
+        let bed_head_south = boxes_for(BlockState::new(block::BED, 8), 393);
+        assert_eq!(bed_head_south.len(), 3);
+        assert_eq!(
+            bed_head_south.as_slice()[0],
+            Aabb::new(0.0, 0.1875, 0.0, 1.0, 0.5625, 1.0)
+        );
+        assert_eq!(
+            bed_head_south.as_slice()[1],
+            Aabb::new(0.0, 0.0, 0.8125, 0.1875, 0.1875, 1.0)
+        );
+        assert_eq!(
+            bed_head_south.as_slice()[2],
+            Aabb::new(0.8125, 0.0, 0.8125, 1.0, 0.1875, 1.0)
+        );
+
+        // 5. Connector cubes: SOUL_SAND connects on all versions, SLIME connects on 1.13+, MOB_SPAWNER never connects
+        let mut conn = MapWorld::new();
+        conn.set(0, 64, 0, BlockState::new(block::FENCE, 0));
+        conn.set(1, 64, 0, BlockState::new(block::SOUL_SAND, 0));
+        for proto in [47, 393] {
+            assert_eq!(
+                boxes_in_world(&conn, BlockPos::new(0, 64, 0), proto).as_slice(),
+                &[Aabb::new(0.375, 64.0, 0.375, 1.0, 65.5, 0.625)],
+                "fence must connect to SOUL_SAND at proto {proto}"
+            );
+        }
+        conn.set(1, 64, 0, BlockState::new(block::SLIME_BLOCK, 0));
+        assert_eq!(
+            boxes_in_world(&conn, BlockPos::new(0, 64, 0), 47).as_slice(),
+            &[Aabb::new(0.375, 64.0, 0.375, 0.625, 65.5, 0.625)]
+        );
+        assert_eq!(
+            boxes_in_world(&conn, BlockPos::new(0, 64, 0), 393).as_slice(),
+            &[Aabb::new(0.375, 64.0, 0.375, 1.0, 65.5, 0.625)]
+        );
+        conn.set(1, 64, 0, BlockState::new(block::MOB_SPAWNER, 0));
+        for proto in [47, 393] {
+            assert_eq!(
+                boxes_in_world(&conn, BlockPos::new(0, 64, 0), proto).as_slice(),
+                &[Aabb::new(0.375, 64.0, 0.375, 0.625, 65.5, 0.625)],
+                "fence must NOT connect to MOB_SPAWNER at proto {proto}"
             );
         }
     }

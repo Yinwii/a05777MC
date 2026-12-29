@@ -32,6 +32,7 @@ pub mod object_type {
     pub const ENDER_PEARL: i8 = 65;
     pub const WITHER_SKULL: i8 = 66;
     pub const FALLING_BLOCK: i8 = 70;
+    pub const SPLASH_POTION: i8 = 73;
     pub const FISHING_HOOK: i8 = 90;
 }
 
@@ -489,6 +490,13 @@ pub enum PlayClientbound {
         player_vy: f32,
         player_vz: f32,
     },
+    /// `0x28` — World / Level event (e.g. `2002` splash potion / `2007` instant splash potion).
+    Effect {
+        effect_id: i32,
+        location: BlockPos,
+        data: i32,
+        disable_relative_volume: bool,
+    },
     /// `0x29` — Plays a named sound effect (`effect_*` are `coord * 8`).
     SoundEffect {
         sound_name: String,
@@ -663,6 +671,7 @@ impl PacketEncode for PlayClientbound {
             Self::BlockAction { .. } => 0x24,
             Self::MapChunkBulk { .. } => 0x26,
             Self::Explosion { .. } => 0x27,
+            Self::Effect { .. } => 0x28,
             Self::SoundEffect { .. } => 0x29,
             Self::Particle { .. } => 0x2A,
             Self::ChangeGameState { .. } => 0x2B,
@@ -1106,6 +1115,17 @@ impl PacketEncode for PlayClientbound {
                 writer.write_f32(*player_vx);
                 writer.write_f32(*player_vy);
                 writer.write_f32(*player_vz);
+            }
+            Self::Effect {
+                effect_id,
+                location,
+                data,
+                disable_relative_volume,
+            } => {
+                writer.write_i32(*effect_id);
+                writer.write_position(*location);
+                writer.write_i32(*data);
+                writer.write_bool(*disable_relative_volume);
             }
             Self::SoundEffect {
                 sound_name,
@@ -1760,6 +1780,12 @@ impl PacketDecode for PlayClientbound {
                     player_vz,
                 })
             }
+            0x28 => Ok(Self::Effect {
+                effect_id: reader.read_i32()?,
+                location: reader.read_position()?,
+                data: reader.read_i32()?,
+                disable_relative_volume: reader.read_bool()?,
+            }),
             0x29 => Ok(Self::SoundEffect {
                 sound_name: reader.read_string()?,
                 effect_x: reader.read_i32()?,
@@ -2613,6 +2639,17 @@ mod tests {
                 data: 1,
                 velocity: Some((100, -200, 300)),
             },
+            PlayClientbound::SpawnObject {
+                entity_id: EntityId(103),
+                kind: object_type::SPLASH_POTION,
+                x: 640,
+                y: 2112,
+                z: -640,
+                pitch: 8,
+                yaw: 32,
+                data: 16421,
+                velocity: Some((400, 200, -300)),
+            },
             PlayClientbound::SpawnMob {
                 entity_id: EntityId(102),
                 mob_type: mob_type::ARMOR_STAND,
@@ -2661,6 +2698,18 @@ mod tests {
                 player_vx: 0.5,
                 player_vy: 1.2,
                 player_vz: -0.3,
+            },
+            PlayClientbound::Effect {
+                effect_id: 2002,
+                location: BlockPos::new(10, 64, -5),
+                data: 16421,
+                disable_relative_volume: false,
+            },
+            PlayClientbound::Effect {
+                effect_id: 1013,
+                location: BlockPos::new(-128, 120, 256),
+                data: 0,
+                disable_relative_volume: true,
             },
             PlayClientbound::SoundEffect {
                 sound_name: "mob.enderdragon.growl".to_string(),
@@ -2938,6 +2987,17 @@ mod tests {
             velocity: None,
         };
         round_trip(&neg_obj);
+
+        // Effect (0x28): i32 effect_id + i64 packed pos + i32 data + bool disable_relative_volume (17 bytes)
+        let eff = PlayClientbound::Effect {
+            effect_id: 2002,
+            location: BlockPos::new(12, 65, -34),
+            data: 16421,
+            disable_relative_volume: false,
+        };
+        assert_eq!(eff.packet_id(), 0x28);
+        assert_eq!(eff.encode_payload().len(), 17);
+        assert_eq!(object_type::SPLASH_POTION, 73);
 
         // Particle extra-data underflow & item ID 0 guard: 36 -> [1, 0], 37/38 -> [1]
         for (pid, raw_data, expected) in [

@@ -1,6 +1,6 @@
-# a05777MC 原创起床战争地图与大厅清单（18 张世界 · 36 份配置）
+# a05777MC 原创地图与大厅清单（18 张起床世界 + 3 张决斗竞技场）
 
-本目录包含 `a05777MC` 程序生成的全部 18 张起床战争 1.8.9 `.mca` 竞技场世界（覆盖 Solo / Doubles / Trios / Quads / 4v4 / Rush 共 6 种模式、36 份竞技场配置）以及主大厅（`bw_lobby`），统一以 `AGPL-3.0-only` 开源。
+本目录包含 `a05777MC` 程序生成的全部 18 张起床战争 1.8.9 `.mca` 竞技场世界（覆盖 Solo / Doubles / Trios / Quads / 4v4 / Rush 共 6 种模式、36 份竞技场配置）、3 张 `48×48` 平面决斗竞技场（`maps/duels/`）以及主大厅（`bw_lobby`），统一以 `AGPL-3.0-only` 开源。
 
 > **地图来源与版权说明**：活跃目录 `maps/arenas/` 与 `config/bedwars/arenas/` 不包含任何第三方 Hypixel 地图资产；历史参考地图已移出活跃服并保存在本地 `.gitignore` 忽略目录 `maps/hypixel_archive/`。所有活跃世界均由 `crates/a05777mc-world/src/original_maps/` 与 `crates/a05777mc-world/src/map_builder.rs` 确定性生成，生成后会自动执行几何、光照、对称性与 3D IoU 相似度检查：
 > ```bash
@@ -45,6 +45,16 @@
 | 16 | 绿洲对决 | Oasis Duel | `oasis_duel` | 2 队 4v4 并肩 + 极速 | 32 | 26 | -12 / +19 | `oasis_duel_4v4.toml`, `rush_oasis_4v4.toml` |
 | 17 | 冰川裂谷 | Glacier Rift | `glacier_rift` | 2 队 4v4 镜像对决 | 32 | 28 | -15 / +22 | `glacier_rift_4v4.toml` |
 | 18 | 绯红圣殿 | Crimson Sanctum | `crimson_sanctum` | 2 队 4v4 镜像对决 | 32 | 22 | -14 / +22 | `crimson_sanctum_4v4.toml` |
+
+## 3 张原创决斗竞技场 (`maps/duels/`)
+
+由 `crates/a05777mc-world/src/duels_maps.rs` 确定性生成（支持 `build_maps` 统一重建），每张地图为 `48×48` 平面 PvP 场地，紧凑落在 `4×4 = 16` 区块内，带完整四周墙体与屏障封顶：
+
+| # | 中文名称 | 英文名称 | 路径 (`maps/duels/`) | 配置入口 |
+|---:|:---|:---|:---|:---|
+| 1 | 角斗场 | Colosseum | `colosseum` | `config/duels.toml` / `config/duels.en.toml` |
+| 2 | 石砌庭院 | Courtyard | `courtyard` | `config/duels.toml` / `config/duels.en.toml` |
+| 3 | 沙石神殿 | Temple | `temple` | `config/duels.toml` / `config/duels.en.toml` |
 
 ## 地图生成检查项
 

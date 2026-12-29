@@ -88,6 +88,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "a05777mc-duels"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "chrono",
+ "dashmap",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "a05777mc-example-plugin"
 version = "0.1.0"
 dependencies = [
@@ -107,6 +126,7 @@ dependencies = [
  "a05777mc-bedwars",
  "a05777mc-bedwars-api",
  "a05777mc-bwaddons",
+ "a05777mc-duels",
  "a05777mc-example-plugin",
  "a05777mc-killtitle",
  "a05777mc-lobby",
@@ -223,6 +243,7 @@ dependencies = [
  "a05777mc-auth",
  "a05777mc-bedwars",
  "a05777mc-bwaddons",
+ "a05777mc-duels",
  "a05777mc-example-plugin",
  "a05777mc-killtitle",
  "a05777mc-lobby",

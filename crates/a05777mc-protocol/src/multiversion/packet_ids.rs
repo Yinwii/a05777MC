@@ -55,6 +55,7 @@ pub struct ClientboundPacketIds {
     pub block_change: i32,
     pub update_sign: i32,
     pub explosion: i32,
+    pub effect: i32,
     pub sound_effect: i32,
     pub particle: i32,
     pub change_game_state: i32,
@@ -328,6 +329,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x23,
             update_sign: 0x33,
             explosion: 0x27,
+            effect: 0x28,
             sound_effect: 0x29,
             particle: 0x2A,
             change_game_state: 0x2B,
@@ -414,6 +416,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
                     block_change: 0x0B,
                     update_sign: 0x46,
                     explosion: 0x1C,
+                    effect: 0x21,
                     sound_effect: 0x19,
                     particle: 0x22,
                     change_game_state: 0x1E,
@@ -498,6 +501,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
                     block_change: 0x0B,
                     update_sign: NO_PACKET_ID,
                     explosion: 0x1C,
+                    effect: 0x21,
                     sound_effect: 0x19,
                     particle: 0x22,
                     change_game_state: 0x1E,
@@ -586,6 +590,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
                     block_change: 0x0B,
                     update_sign: NO_PACKET_ID,
                     explosion: 0x1C,
+                    effect: 0x21,
                     sound_effect: 0x19,
                     particle: 0x22,
                     change_game_state: 0x1E,
@@ -670,6 +675,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
                     block_change: 0x0B,
                     update_sign: NO_PACKET_ID,
                     explosion: 0x1C,
+                    effect: 0x21,
                     sound_effect: 0x19,
                     particle: 0x22,
                     change_game_state: 0x1E,
@@ -755,6 +761,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x0B,
             update_sign: NO_PACKET_ID,
             explosion: 0x1E,
+            effect: 0x23,
             sound_effect: 0x1A,
             particle: 0x24,
             change_game_state: 0x20,
@@ -838,6 +845,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x0B,
             update_sign: NO_PACKET_ID,
             explosion: 0x1C,
+            effect: 0x22,
             sound_effect: 0x19,
             particle: 0x23,
             change_game_state: 0x1E,
@@ -921,6 +929,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x0C,
             update_sign: NO_PACKET_ID,
             explosion: 0x1D,
+            effect: 0x23,
             sound_effect: 0x1A,
             particle: 0x24,
             change_game_state: 0x1F,
@@ -1004,6 +1013,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x0B,
             update_sign: NO_PACKET_ID,
             explosion: 0x1C,
+            effect: 0x22,
             sound_effect: 0x19,
             particle: 0x23,
             change_game_state: 0x1E,
@@ -1087,6 +1097,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x0B,
             update_sign: NO_PACKET_ID,
             explosion: 0x1B,
+            effect: 0x21,
             sound_effect: 0x18,
             particle: 0x22,
             change_game_state: 0x1D,
@@ -1170,6 +1181,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x0C,
             update_sign: NO_PACKET_ID,
             explosion: 0x1C,
+            effect: 0x23,
             sound_effect: 0x19,
             particle: 0x24,
             change_game_state: 0x1E,
@@ -1253,6 +1265,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x0C,
             update_sign: NO_PACKET_ID,
             explosion: 0x1C,
+            effect: 0x23,
             sound_effect: 0x19,
             particle: 0x24,
             change_game_state: 0x1E,
@@ -1336,6 +1349,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x09,
             update_sign: NO_PACKET_ID,
             explosion: 0x19,
+            effect: 0x20,
             sound_effect: 0x16,
             particle: 0x21,
             change_game_state: 0x1B,
@@ -1419,6 +1433,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x09,
             update_sign: NO_PACKET_ID,
             explosion: 0x1B,
+            effect: 0x22,
             sound_effect: 0x17,
             particle: 0x23,
             change_game_state: 0x1D,
@@ -1502,6 +1517,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x09,
             update_sign: NO_PACKET_ID,
             explosion: 0x1A,
+            effect: 0x21,
             sound_effect: 0x5E,
             particle: 0x22,
             change_game_state: 0x1C,
@@ -1585,6 +1601,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x0A,
             update_sign: NO_PACKET_ID,
             explosion: 0x1D,
+            effect: 0x25,
             sound_effect: 0x62,
             particle: 0x26,
             change_game_state: 0x1F,
@@ -1668,6 +1685,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x09,
             update_sign: NO_PACKET_ID,
             explosion: 0x1E,
+            effect: 0x26,
             sound_effect: 0x64,
             particle: 0x27,
             change_game_state: 0x20,
@@ -1751,6 +1769,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x09,
             update_sign: NO_PACKET_ID,
             explosion: 0x1E,
+            effect: 0x26,
             sound_effect: 0x66,
             particle: 0x27,
             change_game_state: 0x20,
@@ -1834,6 +1853,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x09,
             update_sign: NO_PACKET_ID,
             explosion: 0x20,
+            effect: 0x28,
             sound_effect: 0x68,
             particle: 0x29,
             change_game_state: 0x22,
@@ -1917,6 +1937,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x09,
             update_sign: NO_PACKET_ID,
             explosion: 0x21,
+            effect: 0x29,
             sound_effect: 0x6F,
             particle: 0x2A,
             change_game_state: 0x23,
@@ -2000,6 +2021,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x08,
             update_sign: NO_PACKET_ID,
             explosion: 0x20,
+            effect: 0x28,
             sound_effect: 0x6E,
             particle: 0x29,
             change_game_state: 0x22,
@@ -2083,6 +2105,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x08,
             update_sign: NO_PACKET_ID,
             explosion: 0x24,
+            effect: 0x2D,
             sound_effect: 0x73,
             particle: 0x2E,
             change_game_state: 0x26,
@@ -2166,6 +2189,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x08,
             update_sign: NO_PACKET_ID,
             explosion: 0x24,
+            effect: 0x2E,
             sound_effect: 0x75,
             particle: 0x2F,
             change_game_state: 0x26,
@@ -2249,6 +2273,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x08,
             update_sign: NO_PACKET_ID,
             explosion: 0x24,
+            effect: 0x2F,
             sound_effect: 0x77,
             particle: 0x30,
             change_game_state: 0x27,
@@ -2332,6 +2357,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             block_change: 0x09,
             update_sign: NO_PACKET_ID,
             explosion: 0x25,
+            effect: 0x30,
             sound_effect: 0x78,
             particle: 0x31,
             change_game_state: 0x28,
@@ -3354,6 +3380,13 @@ mod tests {
 
             assert_ne!(cb.update_block_entity, NO_PACKET_ID, "missing update_block_entity for {ver}");
             assert_ne!(cb.block_action, NO_PACKET_ID, "missing block_action for {ver}");
+            assert_ne!(cb.effect, NO_PACKET_ID, "missing effect for {ver}");
+            if p == 47 {
+                assert_eq!(cb.effect, 0x28, "1.8.9 effect packet ID mismatch");
+            } else {
+                assert_eq!(cb.effect, cb.chunk_data + 1, "effect vs chunk_data order for {ver}");
+                assert_eq!(cb.effect, cb.particle - 1, "effect vs particle order for {ver}");
+            }
             assert_eq!(cb.update_sign != NO_PACKET_ID, p <= 109, "update_sign for {ver}");
             if p >= 110 {
                 assert_eq!(cb.update_block_entity, cb.block_change - 2, "update_block_entity order for {ver}");
@@ -3402,6 +3435,7 @@ mod tests {
                 ("block_change", cb.block_change),
                 ("update_sign", cb.update_sign),
                 ("explosion", cb.explosion),
+                ("effect", cb.effect),
                 ("sound_effect", cb.sound_effect),
                 ("particle", cb.particle),
                 ("change_game_state", cb.change_game_state),
@@ -3715,6 +3749,55 @@ mod tests {
             let cb = clientbound_ids_for(ver);
             assert_eq!(cb.update_tags, exp_tags, "update_tags mismatch for {ver}");
             assert_eq!(cb.swing_animation, exp_swing, "swing_animation mismatch for {ver}");
+        }
+    }
+
+    #[test]
+    fn golden_effect_ids_across_all_eras() {
+        let expected: &[(ProtocolVersion, i32)] = &[
+            (ProtocolVersion::V1_8_9, 0x28),
+            (ProtocolVersion::V1_9, 0x21),
+            (ProtocolVersion::V1_9_2, 0x21),
+            (ProtocolVersion::V1_9_4, 0x21),
+            (ProtocolVersion::V1_10, 0x21),
+            (ProtocolVersion::V1_11_2, 0x21),
+            (ProtocolVersion::V1_12, 0x21),
+            (ProtocolVersion::V1_12_2, 0x21),
+            (ProtocolVersion::V1_13, 0x23),
+            (ProtocolVersion::V1_13_2, 0x23),
+            (ProtocolVersion::V1_14, 0x22),
+            (ProtocolVersion::V1_14_4, 0x22),
+            (ProtocolVersion::V1_15_2, 0x23),
+            (ProtocolVersion::V1_16, 0x22),
+            (ProtocolVersion::V1_16_4, 0x21),
+            (ProtocolVersion::V1_17_1, 0x23),
+            (ProtocolVersion::V1_18_2, 0x23),
+            (ProtocolVersion::V1_19, 0x20),
+            (ProtocolVersion::V1_19_2, 0x22),
+            (ProtocolVersion::V1_19_3, 0x21),
+            (ProtocolVersion::V1_19_4, 0x25),
+            (ProtocolVersion::V1_20, 0x25),
+            (ProtocolVersion::V1_20_2, 0x26),
+            (ProtocolVersion::V1_20_4, 0x26),
+            (ProtocolVersion::V1_20_6, 0x28),
+            (ProtocolVersion::V1_21_1, 0x28),
+            (ProtocolVersion::V1_21_3, 0x29),
+            (ProtocolVersion::V1_21_4, 0x29),
+            (ProtocolVersion::V1_21_5, 0x28),
+            (ProtocolVersion::V1_21_8, 0x28),
+            (ProtocolVersion::V1_21_10, 0x2D),
+            (ProtocolVersion::V1_21_11, 0x2D),
+            (ProtocolVersion::V26_1, 0x2E),
+            (ProtocolVersion::V26_2, 0x2E),
+            (ProtocolVersion::V26_3, 0x2F),
+            (ProtocolVersion::V26_4, 0x30),
+            (ProtocolVersion::V26_4_1, 0x30),
+            (ProtocolVersion { protocol: 780 }, 0x30),
+        ];
+
+        for &(ver, exp_effect) in expected {
+            let cb = clientbound_ids_for(ver);
+            assert_eq!(cb.effect, exp_effect, "effect (level_event) mismatch for {ver}");
         }
     }
 
